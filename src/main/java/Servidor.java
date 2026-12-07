@@ -1,11 +1,16 @@
 /*Este es el servidor principal, se ocupa para todas las comunicaciones entre clientes
  * y el manejo de usuarios. Tiene una ventana donde aparecen los jugadores conectados,
- * un botón para iniciar el torneo y una bitácora con lo que va pasando.
+ * un selector de juego, un botón para iniciar el torneo y una bitácora.
  *
  * Torneo: eliminación directa. Se empareja a los jugadores por rondas y en cada
  * partida gana el primero que presiona "¡Gané!" en su cliente. Si sobra un jugador
  * en una ronda (número impar) pasa directo a la siguiente. Termina cuando queda
- * un solo jugador: el campeón.*/
+ * un solo jugador: el campeón.
+ *
+ * Protocolos:
+ *  - TCP (puerto 5000): login, avisos del torneo y "¡Gané!".
+ *  - UDP unicast (puerto 5001): los movimientos de las piezas. Cada cliente se los manda
+ *    al servidor y el servidor se los reenvía al rival de esa partida.*/
 
 
 import com.google.gson.JsonObject;
@@ -15,6 +20,7 @@ import com.google.gson.JsonSyntaxException;
 import javax.swing.BorderFactory;
 import javax.swing.DefaultListModel;
 import javax.swing.JButton;
+import javax.swing.JComboBox;
 import javax.swing.JFrame;
 import javax.swing.JLabel;
 import javax.swing.JList;
@@ -30,8 +36,12 @@ import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.PrintWriter;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.SocketAddress;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -41,9 +51,13 @@ import java.util.concurrent.ConcurrentHashMap;
 
 public class Servidor extends JFrame {
     public static final int PUERTO = 5000;
+    public static final int PUERTO_UDP = 9999;
 
     //mínimo de jugadores conectados para poder iniciar (ponle 2 cuando ya no estés probando solo)
     public static final int MIN_JUGADORES = 2;
+
+    //juegos que se pueden elegir (por ahora solo uno)
+    private static final String[] JUEGOS = {"Damas"};
 
     //usuarios registrados
     private final Map<String, String> usuarios = new ConcurrentHashMap<>();
@@ -51,9 +65,14 @@ public class Servidor extends JFrame {
     //jugadores con la sesión abierta
     private final Map<String, PrintWriter> conectados = new ConcurrentHashMap<>();
 
+    //dirección UDP desde donde escribe cada jugador (se aprende con sus paquetes)
+    private final Map<String, SocketAddress> direccionesUDP = new ConcurrentHashMap<>();
+    private volatile DatagramSocket socketUDP;
+
     //---- estado del torneo (todo se toca dentro de synchronized(conectados)) ----
     private boolean torneoEnCurso = false;
     private int ronda = 0;
+    private String juegoActual = JUEGOS[0];
     //quién juega contra quién en las partidas que siguen sin resultado
     private final Map<String, String> rivales = new HashMap<>();
     //jugadores que ya ganaron su partida de la ronda actual (o pasaron directo)
@@ -64,6 +83,7 @@ public class Servidor extends JFrame {
     private final JList<String> listaJugadores = new JList<>(modeloJugadores);
     private final JLabel etiquetaEstado = new JLabel("Iniciando servidor...");
     private final JLabel etiquetaContador = new JLabel();
+    private final JComboBox<String> comboJuego = new JComboBox<>(JUEGOS);
     private final JButton botonIniciar = new JButton("Iniciar torneo");
     private final JTextArea bitacora = new JTextArea(8, 30);
 
@@ -102,13 +122,21 @@ public class Servidor extends JFrame {
         scrollBitacora.setPreferredSize(new java.awt.Dimension(320, 140));
         centro.add(scrollBitacora, BorderLayout.SOUTH);
 
-        //abajo: botón para iniciar
+        //abajo: selector de juego y botón para iniciar
+        JPanel selectorJuego = new JPanel(new BorderLayout(8, 0));
+        selectorJuego.add(new JLabel("Juego:"), BorderLayout.WEST);
+        selectorJuego.add(comboJuego, BorderLayout.CENTER);
+
         botonIniciar.setFont(botonIniciar.getFont().deriveFont(Font.BOLD, 15f));
         botonIniciar.addActionListener(e -> iniciarTorneo());
 
+        JPanel abajo = new JPanel(new BorderLayout(0, 8));
+        abajo.add(selectorJuego, BorderLayout.NORTH);
+        abajo.add(botonIniciar, BorderLayout.SOUTH);
+
         panel.add(arriba, BorderLayout.NORTH);
         panel.add(centro, BorderLayout.CENTER);
-        panel.add(botonIniciar, BorderLayout.SOUTH);
+        panel.add(abajo, BorderLayout.SOUTH);
 
         actualizarContador();
 
@@ -117,9 +145,12 @@ public class Servidor extends JFrame {
         pack();
         setLocationRelativeTo(null); //centrar la ventana
 
-        //el servidor escucha en otro hilo para no congelar la ventana
+        //el servidor escucha en otros hilos para no congelar la ventana
         Thread hiloServidor = new Thread(this::escucharClientes);
         hiloServidor.start();
+
+        Thread hiloUDP = new Thread(this::escucharUDP);
+        hiloUDP.start();
     }
 
     //Acepta clientes sin parar, cada uno se atiende en su propio hilo
@@ -140,6 +171,79 @@ public class Servidor extends JFrame {
         } catch (IOException e) {
             System.err.println("TCP: Error del servidor: " + e.getMessage());
             SwingUtilities.invokeLater(() -> etiquetaEstado.setText("Error: " + e.getMessage()));
+        }
+    }
+
+    // ------------------------------------------------------------------
+    //  UDP: movimientos de las piezas
+    // ------------------------------------------------------------------
+
+    //Recibe los datagramas de todos los clientes y se los reenvía a su rival
+    private void escucharUDP() {
+        System.out.println("UDP: Servidor encargado de los movimientos");
+
+        try (DatagramSocket socket = new DatagramSocket(PUERTO_UDP)) {
+            socketUDP = socket;
+            System.out.println("UDP: Socket creado en el puerto " + PUERTO_UDP);
+
+            byte[] buffer = new byte[1024];
+            while (true) {
+                DatagramPacket datagrama = new DatagramPacket(buffer, buffer.length);
+                socket.receive(datagrama);
+
+                String texto = new String(datagrama.getData(), 0, datagrama.getLength(),
+                        StandardCharsets.UTF_8);
+                procesarUDP(texto, datagrama.getSocketAddress());
+            }
+        } catch (IOException e) {
+            System.err.println("UDP: Error del servidor: " + e.getMessage());
+            //avisar también en la ventana, porque sin UDP no se verían los movimientos
+            registrar("ERROR UDP en el puerto " + PUERTO_UDP + ": " + e.getMessage()
+                    + " (¿hay otro Servidor abierto o algo usando ese puerto?)");
+        } finally {
+            socketUDP = null;
+        }
+    }
+
+    //Mensajes UDP: "registro" (solo avisa su dirección) y "mov" (movimiento de una pieza)
+    private void procesarUDP(String texto, SocketAddress origen) {
+        try {
+            JsonObject datos = JsonParser.parseString(texto).getAsJsonObject();
+            String tipo = datos.get("tipo").getAsString();
+            String usuario = datos.get("usuario").getAsString();
+
+            //solo se atiende a jugadores con la sesión abierta
+            if (!conectados.containsKey(usuario)) {
+                return;
+            }
+            direccionesUDP.put(usuario, origen);
+
+            if (tipo.equals("mov")) {
+                String rival;
+                synchronized (conectados) {
+                    rival = rivales.get(usuario);
+                }
+                if (rival != null) {
+                    //se reenvía tal cual al rival de esa partida
+                    enviarUDP(texto, direccionesUDP.get(rival));
+                }
+            }
+        } catch (RuntimeException e) {
+            //JSON inválido o faltaron campos: se ignora el datagrama
+            System.err.println("UDP: Datagrama inválido desde " + origen);
+        }
+    }
+
+    private void enviarUDP(String texto, SocketAddress destino) {
+        DatagramSocket socket = socketUDP;
+        if (socket == null || destino == null) {
+            return;
+        }
+        byte[] datos = texto.getBytes(StandardCharsets.UTF_8);
+        try {
+            socket.send(new DatagramPacket(datos, datos.length, destino));
+        } catch (IOException e) {
+            System.err.println("UDP: No se pudo reenviar: " + e.getMessage());
         }
     }
 
@@ -185,11 +289,14 @@ public class Servidor extends JFrame {
 
             torneoEnCurso = true;
             ronda = 0;
+            juegoActual = (String) comboJuego.getSelectedItem();
 
             for (String jugador : participantes) {
-                enviar(jugador, mensaje("inicio", "¡El torneo ha comenzado!"));
+                JsonObject aviso = mensaje("inicio", "¡El torneo ha comenzado! Juego: " + juegoActual);
+                aviso.addProperty("juego", juegoActual);
+                enviar(jugador, aviso);
             }
-            registrar("Torneo iniciado con " + participantes.size() + " jugadores");
+            registrar("Torneo de " + juegoActual + " iniciado con " + participantes.size() + " jugadores");
 
             iniciarRonda(participantes);
         }
@@ -218,8 +325,8 @@ public class Servidor extends JFrame {
             String b = jugadores.get(i + 1);
             rivales.put(a, b);
             rivales.put(b, a);
-            enviarPartida(a, b);
-            enviarPartida(b, a);
+            enviarPartida(a, b, 0); //el primero juega con el lado 0 (azules)
+            enviarPartida(b, a, 1); //el segundo con el lado 1 (rojas)
             registrar("Ronda " + ronda + ": " + a + " vs " + b);
         }
 
@@ -233,10 +340,13 @@ public class Servidor extends JFrame {
         }
     }
 
-    private void enviarPartida(String jugador, String rival) {
-        JsonObject m = mensaje("partida", "Ronda " + ronda + ": te toca contra " + rival);
+    private void enviarPartida(String jugador, String rival, int lado) {
+        JsonObject m = mensaje("partida",
+                "Ronda " + ronda + ": te toca contra " + rival + " (" + juegoActual + ")");
         m.addProperty("ronda", ronda);
         m.addProperty("rival", rival);
+        m.addProperty("juego", juegoActual);
+        m.addProperty("lado", lado);
         enviar(jugador, m);
     }
 
@@ -341,6 +451,7 @@ public class Servidor extends JFrame {
         etiquetaContador.setText("Jugadores conectados: " + total
                 + (enCurso ? "  (torneo en curso)" : ""));
         botonIniciar.setEnabled(!enCurso && total >= MIN_JUGADORES);
+        comboJuego.setEnabled(!enCurso); //no se cambia de juego a la mitad del torneo
     }
 
     //Se encarga de atender a un solo cliente
@@ -435,6 +546,7 @@ public class Servidor extends JFrame {
                         conectados.remove(usuarioSesion);
                         manejarDesconexion(usuarioSesion);
                     }
+                    direccionesUDP.remove(usuarioSesion);
                     jugadorSalio(usuarioSesion);
                 }
             }

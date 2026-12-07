@@ -1,7 +1,8 @@
 /*Versión con ventana del cliente, los jugadores la usan para iniciar sesión
  * y participar en el torneo. Se conecta directo al Servidor por TCP.
- * En esta versión, cuando le toca una partida, el jugador tiene un botón
- * "¡Gané!" para avisar al servidor que ganó.*/
+ * Cuando le toca una partida se abre el tablero de damas; los movimientos
+ * se mandan por UDP (pasan por el servidor, que se los reenvía al rival) y el
+ * jugador tiene un botón "¡Gané!" para avisar al servidor por TCP que ganó.*/
 
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
@@ -17,21 +18,31 @@ import javax.swing.SwingConstants;
 import javax.swing.SwingUtilities;
 import javax.swing.SwingWorker;
 import javax.swing.UIManager;
+import java.awt.BorderLayout;
 import java.awt.Color;
+import java.awt.Dimension;
 import java.awt.Font;
 import java.awt.GridBagConstraints;
 import java.awt.GridBagLayout;
 import java.awt.Insets;
+import java.awt.Toolkit;
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.PrintWriter;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
+import java.net.InetAddress;
 import java.net.Socket;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.ExecutionException;
 
 public class Cliente extends JFrame {
     private static final String HOST_SERVIDOR = "127.0.0.1";
     private static final int PUERTO_SERVIDOR = 5000;
+    private static final int PUERTO_UDP_SERVIDOR = 9999;
 
     private final JTextField campoUsuario = new JTextField(18);
     private final JPasswordField campoContrasenia = new JPasswordField(18);
@@ -42,10 +53,23 @@ public class Cliente extends JFrame {
     private JLabel etiquetaSala;
     private JButton botonGane;
 
-    //la conexión se queda abierta después del login para hablar con el servidor
+    private String miUsuario;
+
+    //la conexión TCP se queda abierta después del login para hablar con el servidor
     private Socket socket;
     private BufferedReader entrada;
     private PrintWriter salida;
+
+    //UDP: movimientos de las piezas
+    private DatagramSocket socketUDP;
+    private InetAddress direccionServidor;
+
+    //tablero de la partida actual (null si no está jugando)
+    private TableroDamas tablero;
+    private JFrame ventanaTablero;
+    private JButton botonGaneTablero; //el mismo "¡Gané!", pero dentro de la ventana del tablero
+    //movimientos del rival que llegaron antes de que se abriera el tablero
+    private final List<int[]> movimientosPendientes = new ArrayList<>();
 
     public Cliente() {
         super("Entrar a la sala");
@@ -128,7 +152,9 @@ public class Cliente extends JFrame {
 
                     if (ok) {
                         //login correcto: pasar a la sala de espera y escuchar al servidor
+                        miUsuario = usuario;
                         mostrarSala(usuario);
+                        abrirUDP();
                         escucharServidor();
                     } else {
                         mostrarResultado(false, respuesta.get("mensaje").getAsString());
@@ -218,9 +244,13 @@ public class Cliente extends JFrame {
         setLocationRelativeTo(null);
     }
 
-    //Le avisa al servidor que este jugador ganó su partida
+    //Le avisa al servidor (por TCP) que este jugador ganó su partida
     private void avisarVictoria() {
-        botonGane.setEnabled(false); //solo se puede avisar una vez por partida
+        //solo se puede avisar una vez por partida
+        botonGane.setEnabled(false);
+        if (botonGaneTablero != null) {
+            botonGaneTablero.setEnabled(false);
+        }
 
         JsonObject mensaje = new JsonObject();
         mensaje.addProperty("tipo", "gane");
@@ -232,6 +262,153 @@ public class Cliente extends JFrame {
         pack();
     }
 
+    // ------------------------------------------------------------------
+    //  UDP: movimientos de las piezas
+    // ------------------------------------------------------------------
+
+    //Abre el socket UDP, le avisa su dirección al servidor y se queda escuchando
+    private void abrirUDP() {
+        try {
+            direccionServidor = InetAddress.getByName(HOST_SERVIDOR);
+            socketUDP = new DatagramSocket();
+        } catch (IOException e) {
+            System.err.println("UDP: No se pudo abrir el socket: " + e.getMessage());
+            etiquetaSala.setForeground(new Color(0xB3302F));
+            etiquetaSala.setText("No se pudo abrir el canal UDP");
+            pack();
+            return;
+        }
+        enviarRegistroUDP();
+        escucharUDP();
+    }
+
+    //Un datagrama para que el servidor sepa desde dónde escribe este jugador
+    private void enviarRegistroUDP() {
+        JsonObject m = new JsonObject();
+        m.addProperty("tipo", "registro");
+        m.addProperty("usuario", miUsuario);
+        enviarUDP(m);
+    }
+
+    //Lo que hace este jugador en el tablero se manda al servidor para que se lo pase al rival
+    private void enviarMovimiento(int pieza, int celda) {
+        JsonObject m = new JsonObject();
+        m.addProperty("tipo", "mov");
+        m.addProperty("usuario", miUsuario);
+        m.addProperty("pieza", pieza);
+        m.addProperty("celda", celda);
+        enviarUDP(m);
+    }
+
+    private void enviarUDP(JsonObject m) {
+        if (socketUDP == null) {
+            return;
+        }
+        byte[] datos = m.toString().getBytes(StandardCharsets.UTF_8);
+        DatagramPacket datagrama = new DatagramPacket(datos, datos.length,
+                direccionServidor, PUERTO_UDP_SERVIDOR);
+        try {
+            socketUDP.send(datagrama);
+        } catch (IOException e) {
+            System.err.println("UDP: No se pudo enviar: " + e.getMessage());
+        }
+    }
+
+    //Recibe en otro hilo los movimientos que hace el rival
+    private void escucharUDP() {
+        Thread hilo = new Thread(() -> {
+            byte[] buffer = new byte[1024];
+            try {
+                while (true) {
+                    DatagramPacket datagrama = new DatagramPacket(buffer, buffer.length);
+                    socketUDP.receive(datagrama);
+                    String texto = new String(datagrama.getData(), 0, datagrama.getLength(),
+                            StandardCharsets.UTF_8);
+
+                    try {
+                        JsonObject m = JsonParser.parseString(texto).getAsJsonObject();
+                        if (m.get("tipo").getAsString().equals("mov")) {
+                            final int pieza = m.get("pieza").getAsInt();
+                            final int celda = m.get("celda").getAsInt();
+                            SwingUtilities.invokeLater(() -> recibirMovimiento(pieza, celda));
+                        }
+                    } catch (RuntimeException e) {
+                        //datagrama raro: se ignora y se sigue escuchando
+                        System.err.println("UDP: Datagrama inválido: " + e.getMessage());
+                    }
+                }
+            } catch (IOException e) {
+                System.err.println("UDP: Se cerró el canal: " + e.getMessage());
+            }
+        });
+        hilo.setDaemon(true);
+        hilo.start();
+    }
+
+    //Aplica en el tablero el movimiento del rival (hilo de Swing)
+    private void recibirMovimiento(int pieza, int celda) {
+        if (tablero != null) {
+            tablero.aplicarMovimiento(pieza, celda);
+        } else {
+            movimientosPendientes.add(new int[]{pieza, celda});
+        }
+    }
+
+    // ------------------------------------------------------------------
+    //  Tablero
+    // ------------------------------------------------------------------
+
+    //Abre la ventana con el tablero de la partida
+    private void abrirTablero(String juego, String rival, int lado) {
+        if (ventanaTablero != null) {
+            ventanaTablero.dispose();
+        }
+
+        tablero = new TableroDamas(lado, this::enviarMovimiento);
+
+        ventanaTablero = new JFrame(juego + ": " + miUsuario + " vs " + rival);
+
+        //el tablero arriba y el botón "¡Gané!" abajo
+        botonGaneTablero = new JButton("¡Gané!");
+        botonGaneTablero.setFont(botonGaneTablero.getFont().deriveFont(Font.BOLD, 15f));
+        botonGaneTablero.addActionListener(e -> avisarVictoria());
+
+        JPanel contenido = new JPanel(new BorderLayout(0, 6));
+        contenido.setBorder(BorderFactory.createEmptyBorder(0, 8, 8, 8));
+        contenido.add(tablero, BorderLayout.CENTER);
+        contenido.add(botonGaneTablero, BorderLayout.SOUTH);
+        ventanaTablero.setContentPane(contenido);
+        ventanaTablero.setDefaultCloseOperation(JFrame.DISPOSE_ON_CLOSE);
+        ventanaTablero.pack();
+        ventanaTablero.setResizable(false);
+
+        //cada jugador a un lado de la pantalla para poder probar con dos clientes en la misma computadora
+        Dimension pantalla = Toolkit.getDefaultToolkit().getScreenSize();
+        int x = (lado == 0) ? 10 : pantalla.width - ventanaTablero.getWidth() - 10;
+        ventanaTablero.setLocation(Math.max(0, x), 10);
+        ventanaTablero.setVisible(true);
+
+        //movimientos del rival que llegaron antes de que se abriera el tablero
+        for (int[] mov : movimientosPendientes) {
+            tablero.aplicarMovimiento(mov[0], mov[1]);
+        }
+        movimientosPendientes.clear();
+    }
+
+    private void cerrarTablero() {
+        if (ventanaTablero != null) {
+            ventanaTablero.dispose();
+            ventanaTablero = null;
+        }
+        tablero = null;
+        botonGaneTablero = null;
+        movimientosPendientes.clear();
+    }
+
+    // ------------------------------------------------------------------
+    //  Avisos del servidor (TCP)
+    // ------------------------------------------------------------------
+
     //Se queda esperando los avisos del servidor en otro hilo
     private void escucharServidor() {
         Thread hilo = new Thread(() -> {
@@ -239,10 +416,7 @@ public class Cliente extends JFrame {
                 String linea;
                 while ((linea = entrada.readLine()) != null) {
                     JsonObject aviso = JsonParser.parseString(linea).getAsJsonObject();
-                    String tipo = aviso.has("tipo") ? aviso.get("tipo").getAsString() : "";
-                    String texto = aviso.get("mensaje").getAsString();
-
-                    SwingUtilities.invokeLater(() -> mostrarAviso(tipo, texto));
+                    SwingUtilities.invokeLater(() -> mostrarAviso(aviso));
                 }
             } catch (IOException | RuntimeException e) {
                 System.err.println("Error del cliente: " + e.getMessage());
@@ -260,8 +434,11 @@ public class Cliente extends JFrame {
         hilo.start();
     }
 
-    //Muestra en la sala lo que mandó el servidor y activa o apaga el botón según el caso
-    private void mostrarAviso(String tipo, String texto) {
+    //Muestra en la sala lo que mandó el servidor, activa o apaga el botón y abre o cierra el tablero
+    private void mostrarAviso(JsonObject aviso) {
+        String tipo = aviso.has("tipo") ? aviso.get("tipo").getAsString() : "";
+        String texto = aviso.has("mensaje") ? aviso.get("mensaje").getAsString() : "";
+
         Color color;
         boolean puedeGanar = false;
 
@@ -269,16 +446,25 @@ public class Cliente extends JFrame {
             case "inicio":
             case "campeon":
                 color = new Color(0x17724B); //verde
+                cerrarTablero();
                 break;
             case "partida":
                 color = new Color(0x17724B);
                 puedeGanar = true; //le toca jugar, se habilita el botón
+
+                String juego = aviso.has("juego") ? aviso.get("juego").getAsString() : "Damas";
+                String rival = aviso.has("rival") ? aviso.get("rival").getAsString() : "?";
+                int lado = aviso.has("lado") ? aviso.get("lado").getAsInt() : 0;
+                abrirTablero(juego, rival, lado);
+                enviarRegistroUDP(); //por si el servidor perdió la dirección UDP
                 break;
             case "eliminado":
                 color = new Color(0xB3302F); //rojo
+                cerrarTablero();
                 break;
             default: //espera, fin, etc.
                 color = Color.DARK_GRAY;
+                cerrarTablero();
                 break;
         }
 
