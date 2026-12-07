@@ -1,5 +1,7 @@
 /*Versión con ventana del cliente, los jugadores la usan para iniciar sesión
- * y emparejarse con otros. Se conecta directo al Servidor por TCP*/
+ * y participar en el torneo. Se conecta directo al Servidor por TCP.
+ * En esta versión, cuando le toca una partida, el jugador tiene un botón
+ * "¡Gané!" para avisar al servidor que ganó.*/
 
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
@@ -36,12 +38,14 @@ public class Cliente extends JFrame {
     private final JButton botonLogin = new JButton("Iniciar sesión");
     private final JLabel etiquetaResultado = new JLabel(" ", SwingConstants.CENTER);
 
-    //etiqueta de la sala de espera (se crea cuando el login sale bien)
+    //elementos de la sala de espera (se crean cuando el login sale bien)
     private JLabel etiquetaSala;
+    private JButton botonGane;
 
-    //la conexión se queda abierta después del login para recibir avisos del servidor
+    //la conexión se queda abierta después del login para hablar con el servidor
     private Socket socket;
     private BufferedReader entrada;
+    private PrintWriter salida;
 
     public Cliente() {
         super("Entrar a la sala");
@@ -144,7 +148,7 @@ public class Cliente extends JFrame {
         Socket nuevo = new Socket(HOST_SERVIDOR, PUERTO_SERVIDOR);
 
         try {
-            PrintWriter salida = new PrintWriter(nuevo.getOutputStream(), true);
+            PrintWriter escritor = new PrintWriter(nuevo.getOutputStream(), true);
             BufferedReader lector = new BufferedReader(new InputStreamReader(nuevo.getInputStream()));
 
             //armar el JSON con los datos del login
@@ -153,7 +157,7 @@ public class Cliente extends JFrame {
             mensaje.addProperty("contrasenia", contrasenia);
 
             System.out.println("Enviando mensaje al servidor: " + mensaje);
-            salida.println(mensaje.toString());
+            escritor.println(mensaje.toString());
 
             //Esperar respuesta
             String respuestaTexto = lector.readLine();
@@ -168,6 +172,7 @@ public class Cliente extends JFrame {
                 //si salió bien, la conexión se queda abierta
                 socket = nuevo;
                 entrada = lector;
+                salida = escritor;
             } else {
                 nuevo.close();
             }
@@ -193,15 +198,38 @@ public class Cliente extends JFrame {
         c.insets = new Insets(0, 0, 12, 0);
         sala.add(saludo, c);
 
-        etiquetaSala = new JLabel("Esperando a que inicie la partida...", SwingConstants.CENTER);
+        etiquetaSala = new JLabel("Esperando a que inicie el torneo...", SwingConstants.CENTER);
         c.gridy = 1;
         c.insets = new Insets(0, 0, 0, 0);
         sala.add(etiquetaSala, c);
+
+        //el botón solo se activa cuando al jugador le toca una partida
+        botonGane = new JButton("¡Gané!");
+        botonGane.setFont(botonGane.getFont().deriveFont(Font.BOLD, 15f));
+        botonGane.setEnabled(false);
+        botonGane.addActionListener(e -> avisarVictoria());
+        c.gridy = 2;
+        c.insets = new Insets(18, 0, 0, 0);
+        sala.add(botonGane, c);
 
         setTitle("Sala de espera");
         setContentPane(sala);
         pack();
         setLocationRelativeTo(null);
+    }
+
+    //Le avisa al servidor que este jugador ganó su partida
+    private void avisarVictoria() {
+        botonGane.setEnabled(false); //solo se puede avisar una vez por partida
+
+        JsonObject mensaje = new JsonObject();
+        mensaje.addProperty("tipo", "gane");
+        salida.println(mensaje.toString());
+        System.out.println("Enviado al servidor: " + mensaje);
+
+        etiquetaSala.setForeground(Color.DARK_GRAY);
+        etiquetaSala.setText("Avisando al servidor...");
+        pack();
     }
 
     //Se queda esperando los avisos del servidor en otro hilo
@@ -211,10 +239,10 @@ public class Cliente extends JFrame {
                 String linea;
                 while ((linea = entrada.readLine()) != null) {
                     JsonObject aviso = JsonParser.parseString(linea).getAsJsonObject();
-                    boolean inicio = aviso.has("tipo") && aviso.get("tipo").getAsString().equals("inicio");
+                    String tipo = aviso.has("tipo") ? aviso.get("tipo").getAsString() : "";
                     String texto = aviso.get("mensaje").getAsString();
 
-                    SwingUtilities.invokeLater(() -> mostrarAviso(inicio, texto));
+                    SwingUtilities.invokeLater(() -> mostrarAviso(tipo, texto));
                 }
             } catch (IOException | RuntimeException e) {
                 System.err.println("Error del cliente: " + e.getMessage());
@@ -222,6 +250,7 @@ public class Cliente extends JFrame {
 
             //si el ciclo terminó, el servidor se cerró o se perdió la conexión
             SwingUtilities.invokeLater(() -> {
+                botonGane.setEnabled(false);
                 etiquetaSala.setForeground(new Color(0xB3302F));
                 etiquetaSala.setText("Se perdió la conexión con el servidor");
                 pack();
@@ -231,9 +260,30 @@ public class Cliente extends JFrame {
         hilo.start();
     }
 
-    //Muestra en la sala lo que mandó el servidor
-    private void mostrarAviso(boolean inicio, String texto) {
-        etiquetaSala.setForeground(inicio ? new Color(0x17724B) : Color.DARK_GRAY);
+    //Muestra en la sala lo que mandó el servidor y activa o apaga el botón según el caso
+    private void mostrarAviso(String tipo, String texto) {
+        Color color;
+        boolean puedeGanar = false;
+
+        switch (tipo) {
+            case "inicio":
+            case "campeon":
+                color = new Color(0x17724B); //verde
+                break;
+            case "partida":
+                color = new Color(0x17724B);
+                puedeGanar = true; //le toca jugar, se habilita el botón
+                break;
+            case "eliminado":
+                color = new Color(0xB3302F); //rojo
+                break;
+            default: //espera, fin, etc.
+                color = Color.DARK_GRAY;
+                break;
+        }
+
+        botonGane.setEnabled(puedeGanar);
+        etiquetaSala.setForeground(color);
         etiquetaSala.setText(texto);
         pack();
     }
