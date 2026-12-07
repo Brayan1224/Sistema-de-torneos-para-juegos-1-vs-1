@@ -1,0 +1,455 @@
+/*Este es el servidor principal, se ocupa para todas las comunicaciones entre clientes
+ * y el manejo de usuarios. Tiene una ventana donde aparecen los jugadores conectados,
+ * un botón para iniciar el torneo y una bitácora con lo que va pasando.
+ *
+ * Torneo: eliminación directa. Se empareja a los jugadores por rondas y en cada
+ * partida gana el primero que presiona "¡Gané!" en su cliente. Si sobra un jugador
+ * en una ronda (número impar) pasa directo a la siguiente. Termina cuando queda
+ * un solo jugador: el campeón.*/
+
+
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
+import com.google.gson.JsonSyntaxException;
+
+import javax.swing.BorderFactory;
+import javax.swing.DefaultListModel;
+import javax.swing.JButton;
+import javax.swing.JFrame;
+import javax.swing.JLabel;
+import javax.swing.JList;
+import javax.swing.JPanel;
+import javax.swing.JScrollPane;
+import javax.swing.JTextArea;
+import javax.swing.SwingUtilities;
+import javax.swing.UIManager;
+import java.awt.BorderLayout;
+import java.awt.Color;
+import java.awt.Font;
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStreamReader;
+import java.io.PrintWriter;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+
+public class Servidor extends JFrame {
+    public static final int PUERTO = 5000;
+
+    //mínimo de jugadores conectados para poder iniciar (ponle 2 cuando ya no estés probando solo)
+    public static final int MIN_JUGADORES = 2;
+
+    //usuarios registrados
+    private final Map<String, String> usuarios = new ConcurrentHashMap<>();
+
+    //jugadores con la sesión abierta
+    private final Map<String, PrintWriter> conectados = new ConcurrentHashMap<>();
+
+    //---- estado del torneo (todo se toca dentro de synchronized(conectados)) ----
+    private boolean torneoEnCurso = false;
+    private int ronda = 0;
+    //quién juega contra quién en las partidas que siguen sin resultado
+    private final Map<String, String> rivales = new HashMap<>();
+    //jugadores que ya ganaron su partida de la ronda actual (o pasaron directo)
+    private final List<String> ganadoresRonda = new ArrayList<>();
+
+    //elementos de la ventana
+    private final DefaultListModel<String> modeloJugadores = new DefaultListModel<>();
+    private final JList<String> listaJugadores = new JList<>(modeloJugadores);
+    private final JLabel etiquetaEstado = new JLabel("Iniciando servidor...");
+    private final JLabel etiquetaContador = new JLabel();
+    private final JButton botonIniciar = new JButton("Iniciar torneo");
+    private final JTextArea bitacora = new JTextArea(8, 30);
+
+    public Servidor() {
+        super("Servidor");
+
+        //usuarios de prueba
+        usuarios.put("ana", "1234");
+        usuarios.put("luis", "abcd");
+        usuarios.put("marta", "1234");
+        usuarios.put("pedro", "1234");
+        usuarios.put("sofia", "1234");
+
+        JPanel panel = new JPanel(new BorderLayout(0, 12));
+        panel.setBorder(BorderFactory.createEmptyBorder(20, 24, 20, 24));
+
+        //parte de arriba: título y estado del servidor
+        JPanel arriba = new JPanel(new BorderLayout(0, 2));
+        JLabel titulo = new JLabel("Sala de jugadores");
+        titulo.setFont(titulo.getFont().deriveFont(Font.BOLD, 22f));
+        etiquetaEstado.setForeground(Color.GRAY);
+        arriba.add(titulo, BorderLayout.NORTH);
+        arriba.add(etiquetaEstado, BorderLayout.SOUTH);
+
+        //centro: lista de jugadores conectados y bitácora del torneo
+        JPanel centro = new JPanel(new BorderLayout(0, 6));
+        centro.add(etiquetaContador, BorderLayout.NORTH);
+        JScrollPane scroll = new JScrollPane(listaJugadores);
+        scroll.setPreferredSize(new java.awt.Dimension(320, 140));
+        centro.add(scroll, BorderLayout.CENTER);
+
+        bitacora.setEditable(false);
+        bitacora.setLineWrap(true);
+        bitacora.setWrapStyleWord(true);
+        JScrollPane scrollBitacora = new JScrollPane(bitacora);
+        scrollBitacora.setPreferredSize(new java.awt.Dimension(320, 140));
+        centro.add(scrollBitacora, BorderLayout.SOUTH);
+
+        //abajo: botón para iniciar
+        botonIniciar.setFont(botonIniciar.getFont().deriveFont(Font.BOLD, 15f));
+        botonIniciar.addActionListener(e -> iniciarTorneo());
+
+        panel.add(arriba, BorderLayout.NORTH);
+        panel.add(centro, BorderLayout.CENTER);
+        panel.add(botonIniciar, BorderLayout.SOUTH);
+
+        actualizarContador();
+
+        setContentPane(panel);
+        setDefaultCloseOperation(JFrame.EXIT_ON_CLOSE);
+        pack();
+        setLocationRelativeTo(null); //centrar la ventana
+
+        //el servidor escucha en otro hilo para no congelar la ventana
+        Thread hiloServidor = new Thread(this::escucharClientes);
+        hiloServidor.start();
+    }
+
+    //Acepta clientes sin parar, cada uno se atiende en su propio hilo
+    private void escucharClientes() {
+        System.out.println("TCP: Servidor encargado de la sesión de los usuarios");
+
+        try (ServerSocket serverSocket = new ServerSocket(PUERTO)) {
+            System.out.println("TCP: Socket creado");
+            SwingUtilities.invokeLater(() -> etiquetaEstado.setText("Escuchando en el puerto " + PUERTO));
+
+            //el servidor nunca deja de aceptar clientes
+            while (true) {
+                Socket clientSocket = serverSocket.accept(); //conexión del cliente aceptada
+
+                Thread hilo = new Thread(new ManejadorCliente(clientSocket));
+                hilo.start();
+            }
+        } catch (IOException e) {
+            System.err.println("TCP: Error del servidor: " + e.getMessage());
+            SwingUtilities.invokeLater(() -> etiquetaEstado.setText("Error: " + e.getMessage()));
+        }
+    }
+
+    // ------------------------------------------------------------------
+    //  Torneo
+    // ------------------------------------------------------------------
+
+    //Arma un mensaje JSON sencillo para los clientes
+    private JsonObject mensaje(String tipo, String texto) {
+        JsonObject m = new JsonObject();
+        m.addProperty("tipo", tipo);
+        m.addProperty("mensaje", texto);
+        return m;
+    }
+
+    //Manda un mensaje a un jugador (si sigue conectado)
+    private void enviar(String usuario, JsonObject m) {
+        PrintWriter out = conectados.get(usuario);
+        if (out != null) {
+            out.println(m.toString());
+        }
+    }
+
+    //Escribe en la consola, en la etiqueta de estado y en la bitácora de la ventana
+    private void registrar(String texto) {
+        System.out.println("TORNEO: " + texto);
+        SwingUtilities.invokeLater(() -> {
+            etiquetaEstado.setText(texto);
+            bitacora.append(texto + "\n");
+            bitacora.setCaretPosition(bitacora.getDocument().getLength());
+        });
+    }
+
+    //Botón "Iniciar torneo": toma a todos los conectados y arranca la ronda 1
+    private void iniciarTorneo() {
+        synchronized (conectados) {
+            if (torneoEnCurso || conectados.size() < MIN_JUGADORES) {
+                return;
+            }
+
+            List<String> participantes = new ArrayList<>(conectados.keySet());
+            Collections.shuffle(participantes); //emparejamiento al azar
+
+            torneoEnCurso = true;
+            ronda = 0;
+
+            for (String jugador : participantes) {
+                enviar(jugador, mensaje("inicio", "¡El torneo ha comenzado!"));
+            }
+            registrar("Torneo iniciado con " + participantes.size() + " jugadores");
+
+            iniciarRonda(participantes);
+        }
+        actualizarContador(); //el botón se bloquea mientras dura el torneo
+    }
+
+    //Empareja a los jugadores y les avisa contra quién les toca (se llama con el candado puesto)
+    private void iniciarRonda(List<String> jugadores) {
+        ronda++;
+        ganadoresRonda.clear();
+        rivales.clear();
+
+        if (jugadores.isEmpty()) {
+            terminarTorneoSinCampeon();
+            return;
+        }
+        if (jugadores.size() == 1) {
+            declararCampeon(jugadores.get(0));
+            return;
+        }
+
+        registrar("--- Ronda " + ronda + " (" + jugadores.size() + " jugadores) ---");
+
+        for (int i = 0; i + 1 < jugadores.size(); i += 2) {
+            String a = jugadores.get(i);
+            String b = jugadores.get(i + 1);
+            rivales.put(a, b);
+            rivales.put(b, a);
+            enviarPartida(a, b);
+            enviarPartida(b, a);
+            registrar("Ronda " + ronda + ": " + a + " vs " + b);
+        }
+
+        //si son impares, el último pasa directo a la siguiente ronda
+        if (jugadores.size() % 2 == 1) {
+            String libre = jugadores.get(jugadores.size() - 1);
+            ganadoresRonda.add(libre);
+            enviar(libre, mensaje("espera",
+                    "Ronda " + ronda + ": pasas directo a la siguiente ronda. Espera a los demás..."));
+            registrar("Ronda " + ronda + ": " + libre + " pasa directo");
+        }
+    }
+
+    private void enviarPartida(String jugador, String rival) {
+        JsonObject m = mensaje("partida", "Ronda " + ronda + ": te toca contra " + rival);
+        m.addProperty("ronda", ronda);
+        m.addProperty("rival", rival);
+        enviar(jugador, m);
+    }
+
+    //Un jugador presionó "¡Gané!" (gana el primero que lo presione en cada partida)
+    private void registrarVictoria(String usuario) {
+        synchronized (conectados) {
+            if (!torneoEnCurso) {
+                return;
+            }
+            String rival = rivales.remove(usuario);
+            if (rival == null) {
+                return; //no tenía partida pendiente (o su rival ya había ganado)
+            }
+            rivales.remove(rival);
+            ganadoresRonda.add(usuario);
+
+            enviar(rival, mensaje("eliminado", "Quedaste eliminado: " + usuario + " ganó la partida"));
+            enviar(usuario, mensaje("espera", "¡Ganaste la partida! Espera a que terminen los demás..."));
+            registrar("Ronda " + ronda + ": ganó " + usuario + " (eliminado: " + rival + ")");
+
+            revisarRonda();
+        }
+    }
+
+    //Si ya no quedan partidas pendientes, pasa a la siguiente ronda (se llama con el candado puesto)
+    private void revisarRonda() {
+        if (rivales.isEmpty()) {
+            iniciarRonda(new ArrayList<>(ganadoresRonda));
+        }
+    }
+
+    //Si alguien se desconecta en pleno torneo no se debe trabar (se llama con el candado puesto)
+    private void manejarDesconexion(String usuario) {
+        if (!torneoEnCurso) {
+            return;
+        }
+        String rival = rivales.remove(usuario);
+        if (rival != null) {
+            //estaba en una partida: su rival gana por default
+            rivales.remove(rival);
+            ganadoresRonda.add(rival);
+            enviar(rival, mensaje("espera", usuario + " se desconectó, avanzas. Espera a los demás..."));
+            registrar("Ronda " + ronda + ": " + usuario + " se desconectó, avanza " + rival);
+            revisarRonda();
+        } else if (ganadoresRonda.remove(usuario)) {
+            //ya había ganado y estaba esperando
+            registrar(usuario + " se desconectó esperando la siguiente ronda");
+            revisarRonda();
+        }
+    }
+
+    private void declararCampeon(String campeon) {
+        enviar(campeon, mensaje("campeon", "¡Eres el campeón del torneo! 🏆"));
+        for (String otro : conectados.keySet()) {
+            if (!otro.equals(campeon)) {
+                enviar(otro, mensaje("fin", "El torneo terminó. El campeón es " + campeon));
+            }
+        }
+        registrar("¡CAMPEÓN: " + campeon + "!");
+        terminarTorneo();
+    }
+
+    private void terminarTorneoSinCampeon() {
+        registrar("El torneo terminó sin campeón (todos se desconectaron)");
+        terminarTorneo();
+    }
+
+    private void terminarTorneo() {
+        torneoEnCurso = false;
+        rivales.clear();
+        ganadoresRonda.clear();
+        SwingUtilities.invokeLater(this::actualizarContador);
+    }
+
+    // ------------------------------------------------------------------
+    //  Lista de jugadores en la ventana
+    // ------------------------------------------------------------------
+
+    //Actualizan la lista de la ventana (siempre desde el hilo de Swing)
+    private void jugadorEntro(String usuario) {
+        SwingUtilities.invokeLater(() -> {
+            modeloJugadores.addElement(usuario);
+            actualizarContador();
+        });
+    }
+
+    private void jugadorSalio(String usuario) {
+        SwingUtilities.invokeLater(() -> {
+            modeloJugadores.removeElement(usuario);
+            actualizarContador();
+        });
+    }
+
+    //Muestra cuántos hay y deja presionar "Iniciar" solo si ya son suficientes y no hay torneo activo
+    //(siempre se llama desde el hilo de Swing)
+    private void actualizarContador() {
+        int total = modeloJugadores.size();
+        boolean enCurso;
+        synchronized (conectados) {
+            enCurso = torneoEnCurso;
+        }
+        etiquetaContador.setText("Jugadores conectados: " + total
+                + (enCurso ? "  (torneo en curso)" : ""));
+        botonIniciar.setEnabled(!enCurso && total >= MIN_JUGADORES);
+    }
+
+    //Se encarga de atender a un solo cliente
+    private class ManejadorCliente implements Runnable {
+        private final Socket clientSocket;
+
+        public ManejadorCliente(Socket clientSocket) {
+            this.clientSocket = clientSocket;
+        }
+
+        @Override
+        public void run() {
+            String clientIP = clientSocket.getInetAddress().getHostAddress();
+            System.out.println("TCP: Cliente conectado desde la IP "
+                    + clientIP);
+
+            String usuarioSesion = null; //queda con valor solo si el login salió bien
+
+            try (
+                    Socket socket = clientSocket; //se cierra solo al terminar
+                    BufferedReader in = new BufferedReader(
+                            new InputStreamReader(socket.getInputStream())
+                    );
+
+                    PrintWriter out = new PrintWriter(socket.getOutputStream(), true)
+            ) {
+                //iniciar sesión
+                String peticion = in.readLine();
+                System.out.println("TCP: Cliente " + clientIP + " mandó " + peticion);
+
+                JsonObject respuesta = new JsonObject();
+
+                try {
+                    //convertir el texto recibido a un objeto JSON
+                    JsonObject datos = JsonParser.parseString(peticion).getAsJsonObject();
+                    String usuario = datos.get("usuario").getAsString();
+                    String contrasenia = datos.get("contrasenia").getAsString();
+
+                    //synchronized para que "Iniciar" no mande nada antes de la respuesta del login
+                    synchronized (conectados) {
+                        if (!contrasenia.equals(usuarios.get(usuario))) {
+                            respuesta.addProperty("estado", "error");
+                            respuesta.addProperty("mensaje", "Usuario o contraseña incorrectos");
+                        } else if (conectados.containsKey(usuario)) {
+                            respuesta.addProperty("estado", "error");
+                            respuesta.addProperty("mensaje", "Ese usuario ya tiene la sesión abierta");
+                        } else {
+                            respuesta.addProperty("estado", "ok");
+                            respuesta.addProperty("mensaje", "Sesión iniciada correctamente");
+                            conectados.put(usuario, out);
+                            usuarioSesion = usuario;
+                        }
+                        out.println(respuesta.toString());
+
+                        //si entra a mitad de un torneo, no participa en ese
+                        if (usuarioSesion != null && torneoEnCurso) {
+                            out.println(mensaje("espera",
+                                    "Hay un torneo en curso, espera al siguiente").toString());
+                        }
+                    }
+                } catch (JsonSyntaxException | IllegalStateException | NullPointerException e) {
+                    //el mensaje no era un JSON válido o le faltaron campos
+                    respuesta.addProperty("estado", "error");
+                    respuesta.addProperty("mensaje", "Petición inválida");
+                    out.println(respuesta.toString());
+                }
+
+                if (usuarioSesion != null) {
+                    jugadorEntro(usuarioSesion);
+
+                    //escuchar lo que mande el cliente hasta que se desconecte
+                    String linea;
+                    while ((linea = in.readLine()) != null) {
+                        try {
+                            JsonObject msg = JsonParser.parseString(linea).getAsJsonObject();
+                            String tipo = msg.get("tipo").getAsString();
+                            if (tipo.equals("gane")) {
+                                registrarVictoria(usuarioSesion);
+                            }
+                        } catch (JsonSyntaxException | IllegalStateException | NullPointerException e) {
+                            //mensaje mal formado: se ignora
+                            System.err.println("TCP: Mensaje inválido de " + usuarioSesion);
+                        }
+                    }
+                }
+            } catch (IOException e) {
+                //si falla un cliente, el servidor y los demás clientes siguen
+                System.err.println("TCP: Error con el cliente " + clientIP + ": " + e.getMessage());
+            } finally {
+                if (usuarioSesion != null) {
+                    synchronized (conectados) {
+                        conectados.remove(usuarioSesion);
+                        manejarDesconexion(usuarioSesion);
+                    }
+                    jugadorSalio(usuarioSesion);
+                }
+            }
+            System.out.println("TCP: Cliente " + clientIP + " desconectado");
+        }
+    }
+
+    public static void main (String[] args) {
+        try {
+            UIManager.setLookAndFeel(UIManager.getSystemLookAndFeelClassName());
+        } catch (Exception e) {
+            //si falla se queda con el aspecto por defecto de Java
+        }
+
+        //las ventanas se crean en el hilo de Swing
+        SwingUtilities.invokeLater(() -> new Servidor().setVisible(true));
+    }
+}
