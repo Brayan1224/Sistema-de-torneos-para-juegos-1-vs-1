@@ -48,10 +48,14 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.net.InetAddress;
 
 public class Servidor extends JFrame {
     public static final int PUERTO = 5000;
     public static final int PUERTO_UDP = 9999;
+    public static final String IP_GRUPO = "228.5.6.7";
+    public static final int PUERTO_MULTICAST = 9877;
+    
 
     //mínimo de jugadores conectados para poder iniciar (ponle 2 cuando ya no estés probando solo)
     public static final int MIN_JUGADORES = 2;
@@ -267,7 +271,7 @@ public class Servidor extends JFrame {
         }
     }
 
-    //Escribe en la consola, en la etiqueta de estado y en la bitácora de la ventana
+    //Escribe en la consola, en la etiqueta de estado, en la bitácora y lo envía por Multicast
     private void registrar(String texto) {
         System.out.println("TORNEO: " + texto);
         SwingUtilities.invokeLater(() -> {
@@ -275,6 +279,23 @@ public class Servidor extends JFrame {
             bitacora.append(texto + "\n");
             bitacora.setCaretPosition(bitacora.getDocument().getLength());
         });
+
+        if (!texto.startsWith("ERROR UDP")) {
+            difundirMulticast(texto);
+        }
+    }
+
+    //Envía un datagrama al grupo Multicast (mismo formato que PR_MulticastServer)
+    private void difundirMulticast(String anuncio) {
+        try (DatagramSocket socket = new DatagramSocket()) {
+            InetAddress grupo = InetAddress.getByName(IP_GRUPO);
+            byte[] buffer = anuncio.getBytes(StandardCharsets.UTF_8);
+
+            DatagramPacket paquete = new DatagramPacket(buffer, buffer.length, grupo, PUERTO_MULTICAST);
+            socket.send(paquete);
+        } catch (IOException e) {
+            System.err.println("MULTICAST: Error al enviar anuncio: " + e.getMessage());
+        }
     }
 
     //Botón "Iniciar torneo": toma a todos los conectados y arranca la ronda 1
@@ -455,6 +476,7 @@ public class Servidor extends JFrame {
     }
 
     //Se encarga de atender a un solo cliente
+    //Se encarga de atender a un solo cliente
     private class ManejadorCliente implements Runnable {
         private final Socket clientSocket;
 
@@ -465,64 +487,93 @@ public class Servidor extends JFrame {
         @Override
         public void run() {
             String clientIP = clientSocket.getInetAddress().getHostAddress();
-            System.out.println("TCP: Cliente conectado desde la IP "
-                    + clientIP);
+            System.out.println("TCP: Cliente conectado desde la IP " + clientIP);
 
-            String usuarioSesion = null; //queda con valor solo si el login salió bien
+            String usuarioSesion = null;
+            Integer idUsuarioSesion = null;
 
             try (
-                    Socket socket = clientSocket; //se cierra solo al terminar
+                    Socket socket = clientSocket;
                     BufferedReader in = new BufferedReader(
                             new InputStreamReader(socket.getInputStream())
                     );
-
                     PrintWriter out = new PrintWriter(socket.getOutputStream(), true)
             ) {
-                //iniciar sesión
-                String peticion = in.readLine();
-                System.out.println("TCP: Cliente " + clientIP + " mandó " + peticion);
+                // Ciclo previo a iniciar sesión: atiende "registro" y "login" en JSON
+                String peticion;
+                while (usuarioSesion == null && (peticion = in.readLine()) != null) {
+                    System.out.println("TCP: Cliente " + clientIP + " mandó " + peticion);
+                    JsonObject respuesta = new JsonObject();
 
-                JsonObject respuesta = new JsonObject();
+                    try {
+                        JsonObject datos = JsonParser.parseString(peticion).getAsJsonObject();
+                        // Si Cliente.java aún no envía "tipo" en el login, asume "login" por defecto
+                        String tipo = datos.has("tipo") ? datos.get("tipo").getAsString() : "login";
 
-                try {
-                    //convertir el texto recibido a un objeto JSON
-                    JsonObject datos = JsonParser.parseString(peticion).getAsJsonObject();
-                    String usuario = datos.get("usuario").getAsString();
-                    String contrasenia = datos.get("contrasenia").getAsString();
+                        // --- CASO 1: REGISTRO DE NUEVO USUARIO ---
+                        if ("registro".equals(tipo)) {
+                            String usuario = datos.get("usuario").getAsString().trim();
+                            String contrasenia = datos.get("contrasenia").getAsString();
+                            String rol = datos.has("rol") ? datos.get("rol").getAsString() : "JUGADOR";
 
-                    //synchronized para que "Iniciar" no mande nada antes de la respuesta del login
-                    synchronized (conectados) {
-                        if (!contrasenia.equals(usuarios.get(usuario))) {
-                            respuesta.addProperty("estado", "error");
-                            respuesta.addProperty("mensaje", "Usuario o contraseña incorrectos");
-                        } else if (conectados.containsKey(usuario)) {
-                            respuesta.addProperty("estado", "error");
-                            respuesta.addProperty("mensaje", "Ese usuario ya tiene la sesión abierta");
-                        } else {
-                            respuesta.addProperty("estado", "ok");
-                            respuesta.addProperty("mensaje", "Sesión iniciada correctamente");
-                            conectados.put(usuario, out);
-                            usuarioSesion = usuario;
+                            String resultadoBD = GestorBD.registrarUsuarioDetallado(usuario, contrasenia, rol);
+
+                            if ("OK".equals(resultadoBD)) {
+                                respuesta.addProperty("estado", "ok");
+                                respuesta.addProperty("mensaje", "Cuenta creada correctamente");
+                            } else if ("DUPLICADO".equals(resultadoBD)) {
+                                respuesta.addProperty("estado", "error");
+                                respuesta.addProperty("mensaje", "Ese nombre de usuario ya está en uso");
+                            } else {
+                                respuesta.addProperty("estado", "error");
+                                respuesta.addProperty("mensaje", "Error al registrar usuario en la BD");
+                            }
+                            out.println(respuesta.toString());
+                            continue; // Permanece a la espera por si ahora intenta iniciar sesión
                         }
+
+                        // --- CASO 2: INICIO DE SESIÓN (VALIDANDO CONTRA POSTGRESQL) ---
+                        String usuario = datos.get("usuario").getAsString().trim();
+                        String contrasenia = datos.get("contrasenia").getAsString();
+
+                        String sesionBD = GestorBD.iniciarSesion(usuario, contrasenia);
+
+                        synchronized (conectados) {
+                            if (sesionBD == null) {
+                                respuesta.addProperty("estado", "error");
+                                respuesta.addProperty("mensaje", "Usuario o contraseña incorrectos");
+                            } else if (conectados.containsKey(usuario)) {
+                                respuesta.addProperty("estado", "error");
+                                respuesta.addProperty("mensaje", "Ese usuario ya tiene la sesión abierta");
+                            } else {
+                                String[] partes = sesionBD.split(":");
+                                idUsuarioSesion = Integer.parseInt(partes[0]);
+                                String rol = partes[1];
+
+                                respuesta.addProperty("estado", "ok");
+                                respuesta.addProperty("mensaje", "Sesión iniciada correctamente");
+                                respuesta.addProperty("rol", rol);
+                                conectados.put(usuario, out);
+                                usuarioSesion = usuario;
+                            }
+                            out.println(respuesta.toString());
+
+                            if (usuarioSesion != null && torneoEnCurso) {
+                                out.println(mensaje("espera",
+                                        "Hay un torneo en curso, espera al siguiente").toString());
+                            }
+                        }
+                    } catch (JsonSyntaxException | IllegalStateException | NullPointerException e) {
+                        respuesta.addProperty("estado", "error");
+                        respuesta.addProperty("mensaje", "Petición inválida");
                         out.println(respuesta.toString());
-
-                        //si entra a mitad de un torneo, no participa en ese
-                        if (usuarioSesion != null && torneoEnCurso) {
-                            out.println(mensaje("espera",
-                                    "Hay un torneo en curso, espera al siguiente").toString());
-                        }
                     }
-                } catch (JsonSyntaxException | IllegalStateException | NullPointerException e) {
-                    //el mensaje no era un JSON válido o le faltaron campos
-                    respuesta.addProperty("estado", "error");
-                    respuesta.addProperty("mensaje", "Petición inválida");
-                    out.println(respuesta.toString());
                 }
 
+                // --- SESIÓN ACTIVA: ESCUCHA ACCIONES DEL JUEGO ---
                 if (usuarioSesion != null) {
                     jugadorEntro(usuarioSesion);
 
-                    //escuchar lo que mande el cliente hasta que se desconecte
                     String linea;
                     while ((linea = in.readLine()) != null) {
                         try {
@@ -532,19 +583,20 @@ public class Servidor extends JFrame {
                                 registrarVictoria(usuarioSesion);
                             }
                         } catch (JsonSyntaxException | IllegalStateException | NullPointerException e) {
-                            //mensaje mal formado: se ignora
                             System.err.println("TCP: Mensaje inválido de " + usuarioSesion);
                         }
                     }
                 }
             } catch (IOException e) {
-                //si falla un cliente, el servidor y los demás clientes siguen
                 System.err.println("TCP: Error con el cliente " + clientIP + ": " + e.getMessage());
             } finally {
                 if (usuarioSesion != null) {
                     synchronized (conectados) {
                         conectados.remove(usuarioSesion);
                         manejarDesconexion(usuarioSesion);
+                    }
+                    if (idUsuarioSesion != null) {
+                        GestorBD.cerrarSesion(idUsuarioSesion);
                     }
                     direccionesUDP.remove(usuarioSesion);
                     jugadorSalio(usuarioSesion);

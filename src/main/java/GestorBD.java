@@ -29,17 +29,21 @@ public class GestorBD {
     }
 
     // 1. Registrar usuario nuevo (rol: "JUGADOR" o "ADMIN")
-    public static boolean registrarUsuario(String username, String password, String rol) {
+    public static String registrarUsuarioDetallado(String username, String password, String rol) {
         String sql = "INSERT INTO usuarios (username, password_hash, rol) VALUES (?, ?, ?)";
         try (Connection conn = ConexionBD.getConexion();
              PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setString(1, username);
             ps.setString(2, sha256(password));
             ps.setString(3, rol);
-            return ps.executeUpdate() > 0;
+            ps.executeUpdate();
+            return "OK";
         } catch (SQLException e) {
+            if ("23505".equals(e.getSQLState())) {
+                return "DUPLICADO";
+            }
             System.err.println("Error al registrar usuario: " + e.getMessage());
-            return false;
+            return "ERROR";
         }
     }
 

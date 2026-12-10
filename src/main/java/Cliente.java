@@ -38,20 +38,30 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ExecutionException;
+import javax.swing.JOptionPane;
+import java.net.MulticastSocket;
+import javax.swing.JScrollPane;
+import javax.swing.JTextArea;
 
 public class Cliente extends JFrame {
     private static final String HOST_SERVIDOR = "127.0.0.1";
     private static final int PUERTO_SERVIDOR = 5000;
     private static final int PUERTO_UDP_SERVIDOR = 9999;
+    private static final String IP_GRUPO = "228.5.6.7";
+    private static final int PUERTO_MULTICAST = 9877;
 
     private final JTextField campoUsuario = new JTextField(18);
     private final JPasswordField campoContrasenia = new JPasswordField(18);
     private final JButton botonLogin = new JButton("Iniciar sesión");
+    private final JButton botonIrRegistro = new JButton("Crear cuenta");
     private final JLabel etiquetaResultado = new JLabel(" ", SwingConstants.CENTER);
+    private RegistroFrame regFrame;
 
     //elementos de la sala de espera (se crean cuando el login sale bien)
     private JLabel etiquetaSala;
+    private JTextArea bitacoraTorneo;
     private JButton botonGane;
+    private MulticastSocket msocket;
 
     private String miUsuario;
 
@@ -109,11 +119,16 @@ public class Cliente extends JFrame {
         panel.add(botonLogin, c);
 
         c.gridy = 7;
+        c.insets = new Insets(4, 0, 4, 0);
+        panel.add(botonIrRegistro, c);
+
+        c.gridy = 8;
         c.insets = new Insets(8, 0, 0, 0);
         panel.add(etiquetaResultado, c);
 
         //al presionar el botón (o Enter) se inicia sesión
         botonLogin.addActionListener(e -> iniciarSesion());
+        botonIrRegistro.addActionListener(e -> abrirRegistro());
         getRootPane().setDefaultButton(botonLogin);
 
         setContentPane(panel);
@@ -155,6 +170,7 @@ public class Cliente extends JFrame {
                         miUsuario = usuario;
                         mostrarSala(usuario);
                         abrirUDP();
+                        escucharMulticast();
                         escucharServidor();
                     } else {
                         mostrarResultado(false, respuesta.get("mensaje").getAsString());
@@ -212,7 +228,7 @@ public class Cliente extends JFrame {
     //Cambia la ventana de login por la sala de espera
     private void mostrarSala(String usuario) {
         JPanel sala = new JPanel(new GridBagLayout());
-        sala.setBorder(BorderFactory.createEmptyBorder(32, 40, 32, 40));
+        sala.setBorder(BorderFactory.createEmptyBorder(24, 32, 24, 32));
 
         GridBagConstraints c = new GridBagConstraints();
         c.gridx = 0;
@@ -221,21 +237,37 @@ public class Cliente extends JFrame {
         JLabel saludo = new JLabel("Hola, " + usuario, SwingConstants.CENTER);
         saludo.setFont(saludo.getFont().deriveFont(Font.BOLD, 22f));
         c.gridy = 0;
-        c.insets = new Insets(0, 0, 12, 0);
+        c.insets = new Insets(0, 0, 8, 0);
         sala.add(saludo, c);
 
         etiquetaSala = new JLabel("Esperando a que inicie el torneo...", SwingConstants.CENTER);
         c.gridy = 1;
-        c.insets = new Insets(0, 0, 0, 0);
+        c.insets = new Insets(0, 0, 14, 0);
         sala.add(etiquetaSala, c);
+
+        JLabel lblAnuncios = new JLabel("Anuncios del torneo:");
+        lblAnuncios.setFont(lblAnuncios.getFont().deriveFont(Font.BOLD, 12f));
+        lblAnuncios.setForeground(Color.DARK_GRAY);
+        c.gridy = 2;
+        c.insets = new Insets(0, 0, 4, 0);
+        sala.add(lblAnuncios, c);
+
+        bitacoraTorneo = new JTextArea(7, 30);
+        bitacoraTorneo.setEditable(false);
+        bitacoraTorneo.setLineWrap(true);
+        bitacoraTorneo.setWrapStyleWord(true);
+        JScrollPane scrollAnuncios = new JScrollPane(bitacoraTorneo);
+        c.gridy = 3;
+        c.insets = new Insets(0, 0, 14, 0);
+        sala.add(scrollAnuncios, c);
 
         //el botón solo se activa cuando al jugador le toca una partida
         botonGane = new JButton("¡Gané!");
         botonGane.setFont(botonGane.getFont().deriveFont(Font.BOLD, 15f));
         botonGane.setEnabled(false);
         botonGane.addActionListener(e -> avisarVictoria());
-        c.gridy = 2;
-        c.insets = new Insets(18, 0, 0, 0);
+        c.gridy = 4;
+        c.insets = new Insets(0, 0, 0, 0);
         sala.add(botonGane, c);
 
         setTitle("Sala de espera");
@@ -480,7 +512,124 @@ public class Cliente extends JFrame {
         etiquetaResultado.setText(texto);
         pack();
     }
+    
+    private void abrirRegistro() {
+        regFrame = new RegistroFrame(new RegistroFrame.OnRegistroListener() {
+            @Override
+            public void onIntentarRegistro(String usuario, String password, String rol) {
+                enviarRegistro(usuario, password, rol);
+            }
 
+            @Override
+            public void onVolverLogin() {
+                Cliente.this.setVisible(true);
+            }
+        });
+
+        // Si cierran la ventana de registro con la 'X', vuelve a mostrar el login
+        regFrame.addWindowListener(new java.awt.event.WindowAdapter() {
+            @Override
+            public void windowClosing(java.awt.event.WindowEvent e) {
+                Cliente.this.setVisible(true);
+            }
+        });
+
+        this.setVisible(false);
+        regFrame.setVisible(true);
+    }
+
+    private void enviarRegistro(String usuario, String password, String rol) {
+        new Thread(() -> {
+            try (Socket socketReg = new Socket(HOST_SERVIDOR, PUERTO_SERVIDOR);
+                 PrintWriter out = new PrintWriter(socketReg.getOutputStream(), true);
+                 BufferedReader in = new BufferedReader(new InputStreamReader(socketReg.getInputStream()))) {
+
+                JsonObject peticion = new JsonObject();
+                peticion.addProperty("tipo", "registro");
+                peticion.addProperty("usuario", usuario);
+                peticion.addProperty("contrasenia", password);
+                peticion.addProperty("rol", rol);
+
+                out.println(peticion.toString());
+
+                String respStr = in.readLine();
+                JsonObject resp = JsonParser.parseString(respStr).getAsJsonObject();
+                String estado = resp.get("estado").getAsString();
+                String mensaje = resp.get("mensaje").getAsString();
+
+                SwingUtilities.invokeLater(() -> {
+                    if ("ok".equals(estado)) {
+                        JOptionPane.showMessageDialog(regFrame, mensaje, "Registro exitoso", JOptionPane.INFORMATION_MESSAGE);
+                        campoUsuario.setText(usuario);
+                        campoContrasenia.setText("");
+                        regFrame.dispose();
+                        Cliente.this.setVisible(true);
+                    } else {
+                        JOptionPane.showMessageDialog(regFrame, mensaje, "Error de registro", JOptionPane.ERROR_MESSAGE);
+                        regFrame.reactivarBoton();
+                    }
+                });
+            } catch (IOException ex) {
+                SwingUtilities.invokeLater(() -> {
+                    JOptionPane.showMessageDialog(regFrame, "No se pudo conectar con el servidor.", "Error de red", JOptionPane.ERROR_MESSAGE);
+                    regFrame.reactivarBoton();
+                });
+            }
+        }).start();
+    }
+    
+    // ------------------------------------------------------------------
+    //  UDP Multicast: anuncios globales del torneo
+    // ------------------------------------------------------------------
+
+    private void escucharMulticast() {
+        Thread hilo = new Thread(() -> {
+            InetAddress grupo = null;
+            try {
+                msocket = new MulticastSocket(PUERTO_MULTICAST);
+                grupo = InetAddress.getByName(IP_GRUPO);
+
+                //Unirnos al grupo multicast
+                msocket.joinGroup(grupo);
+                System.out.println("MULTICAST: Unido a " + IP_GRUPO + ":" + PUERTO_MULTICAST);
+
+                byte[] buffer = new byte[1024];
+                DatagramPacket paquete = new DatagramPacket(buffer, buffer.length);
+
+                while (!msocket.isClosed()) {
+                    msocket.receive(paquete);
+                    String mensaje = new String(
+                        paquete.getData(),
+                        paquete.getOffset(),
+                        paquete.getLength(),
+                        StandardCharsets.UTF_8
+                    );
+
+                    SwingUtilities.invokeLater(() -> {
+                        if (bitacoraTorneo != null) {
+                            bitacoraTorneo.append(mensaje + "\n");
+                            bitacoraTorneo.setCaretPosition(bitacoraTorneo.getDocument().getLength());
+                        }
+                    });
+
+                    paquete.setLength(buffer.length);
+                }
+            } catch (IOException ioe) {
+                System.err.println("MULTICAST: Canal cerrado: " + ioe.getMessage());
+            } finally {
+                if (msocket != null && grupo != null) {
+                    try {
+                        msocket.leaveGroup(grupo);
+                        msocket.close();
+                    } catch (IOException ignored) {
+                    }
+                }
+            }
+        });
+        hilo.setDaemon(true);
+        hilo.start();
+    }
+    
     public static void main(String[] args) {
         System.out.println("CLIENTE GUI INICIADO");
 
