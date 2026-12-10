@@ -49,6 +49,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.net.InetAddress;
+import javax.net.ssl.SSLServerSocket;
+import javax.net.ssl.SSLServerSocketFactory;
+import javax.net.ssl.SSLSocket;
 
 public class Servidor extends JFrame {
     public static final int PUERTO = 5000;
@@ -157,24 +160,30 @@ public class Servidor extends JFrame {
         hiloUDP.start();
     }
 
-    //Acepta clientes sin parar, cada uno se atiende en su propio hilo
+    //Acepta clientes mediante canal cifrado SSL/TLS
     private void escucharClientes() {
-        System.out.println("TCP: Servidor encargado de la sesión de los usuarios");
+        System.out.println("SSL/TLS: Servidor encargado de la sesión y registro de los usuarios");
 
-        try (ServerSocket serverSocket = new ServerSocket(PUERTO)) {
-            System.out.println("TCP: Socket creado");
-            SwingUtilities.invokeLater(() -> etiquetaEstado.setText("Escuchando en el puerto " + PUERTO));
+        // Configuración del KeyStore (igual que en PRServerSeguro)
+        System.setProperty("javax.net.ssl.keyStore", "keystore.jks");
+        System.setProperty("javax.net.ssl.keyStorePassword", "123456");
 
-            //el servidor nunca deja de aceptar clientes
-            while (true) {
-                Socket clientSocket = serverSocket.accept(); //conexión del cliente aceptada
+        try {
+            SSLServerSocketFactory ssf = (SSLServerSocketFactory) SSLServerSocketFactory.getDefault();
+            try (SSLServerSocket serverSocket = (SSLServerSocket) ssf.createServerSocket(PUERTO)) {
+                System.out.println("SSL/TLS: Socket seguro creado en el puerto " + PUERTO);
+                SwingUtilities.invokeLater(() -> etiquetaEstado.setText("Escuchando (SSL/TLS) en puerto " + PUERTO));
 
-                Thread hilo = new Thread(new ManejadorCliente(clientSocket));
-                hilo.start();
+                while (true) {
+                    SSLSocket clientSocket = (SSLSocket) serverSocket.accept();
+                    Thread hilo = new Thread(new ManejadorCliente(clientSocket));
+                    hilo.start();
+                }
             }
         } catch (IOException e) {
-            System.err.println("TCP: Error del servidor: " + e.getMessage());
-            SwingUtilities.invokeLater(() -> etiquetaEstado.setText("Error: " + e.getMessage()));
+            System.err.println("SSL/TLS: Error del servidor: " + e.getMessage());
+            System.err.println("Verifica que exista el archivo keystore.jks en la raíz del proyecto.");
+            SwingUtilities.invokeLater(() -> etiquetaEstado.setText("Error SSL: " + e.getMessage()));
         }
     }
 

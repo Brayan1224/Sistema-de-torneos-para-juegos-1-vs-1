@@ -42,6 +42,8 @@ import javax.swing.JOptionPane;
 import java.net.MulticastSocket;
 import javax.swing.JScrollPane;
 import javax.swing.JTextArea;
+import javax.net.ssl.SSLSocket;
+import javax.net.ssl.SSLSocketFactory;
 
 public class Cliente extends JFrame {
     private static final String HOST_SERVIDOR = "127.0.0.1";
@@ -80,10 +82,13 @@ public class Cliente extends JFrame {
     private JButton botonGaneTablero; //el mismo "¡Gané!", pero dentro de la ventana del tablero
     //movimientos del rival que llegaron antes de que se abriera el tablero
     private final List<int[]> movimientosPendientes = new ArrayList<>();
-
+    
     public Cliente() {
         super("Entrar a la sala");
-
+        
+        System.setProperty("javax.net.ssl.trustStore", "keystore.jks");
+        System.setProperty("javax.net.ssl.trustStorePassword", "123456");
+        
         JPanel panel = new JPanel(new GridBagLayout());
         panel.setBorder(BorderFactory.createEmptyBorder(24, 28, 24, 28));
 
@@ -187,9 +192,13 @@ public class Cliente extends JFrame {
 
     //Mismo envío de siempre: arma el JSON, lo manda por TCP y espera la respuesta
     private JsonObject enviarLogin(String usuario, String contrasenia) throws IOException {
-        Socket nuevo = new Socket(HOST_SERVIDOR, PUERTO_SERVIDOR);
+    SSLSocketFactory sf = (SSLSocketFactory) SSLSocketFactory.getDefault();
+    SSLSocket nuevo = (SSLSocket) sf.createSocket(HOST_SERVIDOR, PUERTO_SERVIDOR);
 
         try {
+            nuevo.startHandshake();
+            System.out.println("SSL/TLS (Login) - Cifrado usado: " + nuevo.getSession().getCipherSuite());
+
             PrintWriter escritor = new PrintWriter(nuevo.getOutputStream(), true);
             BufferedReader lector = new BufferedReader(new InputStreamReader(nuevo.getInputStream()));
 
@@ -540,9 +549,13 @@ public class Cliente extends JFrame {
 
     private void enviarRegistro(String usuario, String password, String rol) {
         new Thread(() -> {
-            try (Socket socketReg = new Socket(HOST_SERVIDOR, PUERTO_SERVIDOR);
+            SSLSocketFactory sf = (SSLSocketFactory) SSLSocketFactory.getDefault();
+            try (SSLSocket socketReg = (SSLSocket) sf.createSocket(HOST_SERVIDOR, PUERTO_SERVIDOR);
                  PrintWriter out = new PrintWriter(socketReg.getOutputStream(), true);
                  BufferedReader in = new BufferedReader(new InputStreamReader(socketReg.getInputStream()))) {
+
+                socketReg.startHandshake();
+                System.out.println("SSL/TLS (Registro) - Cifrado usado: " + socketReg.getSession().getCipherSuite());
 
                 JsonObject peticion = new JsonObject();
                 peticion.addProperty("tipo", "registro");
