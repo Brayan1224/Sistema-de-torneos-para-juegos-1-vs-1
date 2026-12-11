@@ -7,12 +7,17 @@
  * en una ronda (número impar) pasa directo a la siguiente. Termina cuando queda
  * un solo jugador: el campeón.
  *
+ * Juegos: Damas y Ajedrez (se elige en la ventana antes de iniciar).
+ *
  * Protocolos:
- *  - TCP (puerto 5000): login, avisos del torneo y "¡Gané!".
- *  - UDP unicast (puerto 5001): los movimientos de las piezas. Cada cliente se los manda
- *    al servidor y el servidor se los reenvía al rival de esa partida.*/
+ *  - SSL/TLS (puerto 5000): registro, login, avisos del torneo, "¡Gané!" y estadísticas.
+ *  - UDP unicast (puerto 9999): los movimientos de las piezas. Cada cliente se los manda
+ *    al servidor y el servidor se los reenvía al rival de esa partida.
+ *  - UDP multicast (grupo 228.5.6.7:9877): anuncios del torneo para todos los jugadores.
+ *  - PostgreSQL (GestorBD): usuarios, torneos, partidas, resultados y estadísticas.*/
 
 
+import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import com.google.gson.JsonSyntaxException;
@@ -49,6 +54,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.net.InetAddress;
+import java.text.SimpleDateFormat;
+import java.util.Date;
+import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import javax.net.ssl.SSLServerSocket;
 import javax.net.ssl.SSLServerSocketFactory;
 import javax.net.ssl.SSLSocket;
@@ -58,16 +68,33 @@ public class Servidor extends JFrame {
     public static final int PUERTO_UDP = 9999;
     public static final String IP_GRUPO = "228.5.6.7";
     public static final int PUERTO_MULTICAST = 9877;
-    
+
 
     //mínimo de jugadores conectados para poder iniciar (ponle 2 cuando ya no estés probando solo)
     public static final int MIN_JUGADORES = 2;
 
-    //juegos que se pueden elegir (por ahora solo uno)
-    private static final String[] JUEGOS = {"Damas"};
+    //juegos que se pueden elegir
+    private static final String[] JUEGOS = {"Damas", "Ajedrez"};
 
-    //usuarios registrados
-    private final Map<String, String> usuarios = new ConcurrentHashMap<>();
+    //---- base de datos ----
+    //Todo lo que se guarda en la BD se manda a este hilo para no frenar el torneo ni el candado;
+    //al ser un solo hilo, las operaciones se hacen en el mismo orden en que se pidieron
+    //(primero se crea el torneo, luego sus partidas, luego se guardan los resultados).
+    private final ExecutorService hiloBD = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "hilo-bd");
+        t.setDaemon(true);
+        return t;
+    });
+    //id de cada jugador con sesión abierta (id_usuario de la BD)
+    private final Map<String, Integer> idsUsuarios = new ConcurrentHashMap<>();
+    //id del torneo actual en la BD (-1 si no se pudo crear); lo asigna el hilo de la BD
+    private volatile int idTorneoActual = -1;
+    //la partida de la BD que corresponde a cada jugador que está jugando (los dos rivales apuntan a la misma)
+    private final Map<String, PartidaBD> partidasActivas = new HashMap<>();
+
+    private static class PartidaBD {
+        volatile int id = -1; //lo asigna el hilo de la BD cuando la crea
+    }
 
     //jugadores con la sesión abierta
     private final Map<String, PrintWriter> conectados = new ConcurrentHashMap<>();
@@ -97,12 +124,8 @@ public class Servidor extends JFrame {
     public Servidor() {
         super("Servidor");
 
-        //usuarios de prueba
-        usuarios.put("ana", "1234");
-        usuarios.put("luis", "abcd");
-        usuarios.put("marta", "1234");
-        usuarios.put("pedro", "1234");
-        usuarios.put("sofia", "1234");
+        //si el servidor se cerró mal la vez pasada, nadie puede seguir "en línea"
+        hiloBD.execute(GestorBD::resetearEnLinea);
 
         JPanel panel = new JPanel(new BorderLayout(0, 12));
         panel.setBorder(BorderFactory.createEmptyBorder(20, 24, 20, 24));
@@ -294,6 +317,15 @@ public class Servidor extends JFrame {
         }
     }
 
+    //Solo para la ventana y la consola del servidor (no se anuncia a los jugadores)
+    private void registrarLocal(String texto) {
+        System.out.println(texto);
+        SwingUtilities.invokeLater(() -> {
+            bitacora.append(texto + "\n");
+            bitacora.setCaretPosition(bitacora.getDocument().getLength());
+        });
+    }
+
     //Envía un datagrama al grupo Multicast (mismo formato que PR_MulticastServer)
     private void difundirMulticast(String anuncio) {
         try (DatagramSocket socket = new DatagramSocket()) {
@@ -328,6 +360,14 @@ public class Servidor extends JFrame {
             }
             registrar("Torneo de " + juegoActual + " iniciado con " + participantes.size() + " jugadores");
 
+            //guardar el torneo en la BD
+            final String nombreTorneo = "Torneo de " + juegoActual + " "
+                    + new SimpleDateFormat("dd/MM/yyyy HH:mm").format(new Date());
+            final String tipoJuegoBD = juegoActual.toUpperCase(Locale.ROOT); //DAMAS o AJEDREZ
+            final int totalJugadores = participantes.size();
+            idTorneoActual = -1;
+            hiloBD.execute(() -> idTorneoActual = GestorBD.crearTorneo(nombreTorneo, tipoJuegoBD, totalJugadores));
+
             iniciarRonda(participantes);
         }
         actualizarContador(); //el botón se bloquea mientras dura el torneo
@@ -355,9 +395,10 @@ public class Servidor extends JFrame {
             String b = jugadores.get(i + 1);
             rivales.put(a, b);
             rivales.put(b, a);
-            enviarPartida(a, b, 0); //el primero juega con el lado 0 (azules)
-            enviarPartida(b, a, 1); //el segundo con el lado 1 (rojas)
+            enviarPartida(a, b, 0); //el primero juega con el lado 0 (blancas)
+            enviarPartida(b, a, 1); //el segundo con el lado 1 (negras)
             registrar("Ronda " + ronda + ": " + a + " vs " + b);
+            crearPartidaBD(a, b, ronda, i / 2 + 1);
         }
 
         //si son impares, el último pasa directo a la siguiente ronda
@@ -392,6 +433,7 @@ public class Servidor extends JFrame {
             }
             rivales.remove(rival);
             ganadoresRonda.add(usuario);
+            guardarResultadoBD(usuario, rival, "VICTORIA");
 
             enviar(rival, mensaje("eliminado", "Quedaste eliminado: " + usuario + " ganó la partida"));
             enviar(usuario, mensaje("espera", "¡Ganaste la partida! Espera a que terminen los demás..."));
@@ -418,6 +460,7 @@ public class Servidor extends JFrame {
             //estaba en una partida: su rival gana por default
             rivales.remove(rival);
             ganadoresRonda.add(rival);
+            guardarResultadoBD(rival, usuario, "DESCONEXION");
             enviar(rival, mensaje("espera", usuario + " se desconectó, avanzas. Espera a los demás..."));
             registrar("Ronda " + ronda + ": " + usuario + " se desconectó, avanza " + rival);
             revisarRonda();
@@ -429,6 +472,7 @@ public class Servidor extends JFrame {
     }
 
     private void declararCampeon(String campeon) {
+        finalizarTorneoBD(campeon);
         enviar(campeon, mensaje("campeon", "¡Eres el campeón del torneo! 🏆"));
         for (String otro : conectados.keySet()) {
             if (!otro.equals(campeon)) {
@@ -440,6 +484,7 @@ public class Servidor extends JFrame {
     }
 
     private void terminarTorneoSinCampeon() {
+        finalizarTorneoBD(null);
         registrar("El torneo terminó sin campeón (todos se desconectaron)");
         terminarTorneo();
     }
@@ -448,7 +493,86 @@ public class Servidor extends JFrame {
         torneoEnCurso = false;
         rivales.clear();
         ganadoresRonda.clear();
+        partidasActivas.clear();
         SwingUtilities.invokeLater(this::actualizarContador);
+    }
+
+    // ------------------------------------------------------------------
+    //  Base de datos (siempre en el hilo hiloBD)
+    // ------------------------------------------------------------------
+
+    //Crea en la BD la partida de un duelo y registra a sus dos jugadores (se llama con el candado puesto)
+    private void crearPartidaBD(String a, String b, int rondaActual, int numero) {
+        final PartidaBD partida = new PartidaBD();
+        partidasActivas.put(a, partida);
+        partidasActivas.put(b, partida);
+
+        final Integer idA = idsUsuarios.get(a);
+        final Integer idB = idsUsuarios.get(b);
+        hiloBD.execute(() -> {
+            int idTorneo = idTorneoActual; //ya lo asignó la tarea que creó el torneo
+            if (idTorneo < 0 || idA == null || idB == null) {
+                return; //la BD falló antes: el torneo sigue, pero sin guardarse
+            }
+            String codigo = "T" + idTorneo + "-R" + rondaActual + "-" + numero;
+            partida.id = GestorBD.crearPartida(codigo, idTorneo, rondaActual);
+            if (partida.id > 0) {
+                GestorBD.unirJugadoresPartida(partida.id, idA, idB);
+            }
+        });
+    }
+
+    //Guarda quién ganó la partida (se llama con el candado puesto)
+    private void guardarResultadoBD(String ganador, String perdedor, String motivo) {
+        final PartidaBD partida = partidasActivas.remove(ganador);
+        partidasActivas.remove(perdedor);
+        final Integer idGanador = idsUsuarios.get(ganador);
+        final Integer idPerdedor = idsUsuarios.get(perdedor);
+        if (partida == null || idGanador == null || idPerdedor == null) {
+            return;
+        }
+        hiloBD.execute(() -> {
+            if (partida.id > 0) {
+                GestorBD.finalizarPartida(partida.id, idGanador, idPerdedor, 1, 0, motivo);
+            }
+        });
+    }
+
+    //Cierra el torneo en la BD (campeon == null si se canceló)
+    private void finalizarTorneoBD(String campeon) {
+        final Integer idCampeon = (campeon == null) ? null : idsUsuarios.get(campeon);
+        hiloBD.execute(() -> {
+            int idTorneo = idTorneoActual;
+            if (idTorneo > 0) {
+                GestorBD.finalizarTorneo(idTorneo, idCampeon);
+            }
+        });
+    }
+
+    //Le manda al jugador la tabla de estadísticas de la BD
+    private void enviarEstadisticas(PrintWriter out) {
+        List<String[]> filas = GestorBD.obtenerEstadisticas();
+        if (filas == null) {
+            out.println(mensaje("estadisticas", "No se pudieron consultar las estadísticas").toString());
+            return;
+        }
+
+        JsonObject m = mensaje("estadisticas", "Estadísticas de los jugadores");
+        JsonArray columnas = new JsonArray();
+        for (String c : new String[]{"Jugador", "Partidas", "Victorias", "Derrotas", "Puntos", "Torneos ganados"}) {
+            columnas.add(c);
+        }
+        JsonArray datos = new JsonArray();
+        for (String[] fila : filas) {
+            JsonArray f = new JsonArray();
+            for (String valor : fila) {
+                f.add(valor);
+            }
+            datos.add(f);
+        }
+        m.add("columnas", columnas);
+        m.add("filas", datos);
+        out.println(m.toString());
     }
 
     // ------------------------------------------------------------------
@@ -484,7 +608,6 @@ public class Servidor extends JFrame {
         comboJuego.setEnabled(!enCurso); //no se cambia de juego a la mitad del torneo
     }
 
-    //Se encarga de atender a un solo cliente
     //Se encarga de atender a un solo cliente
     private class ManejadorCliente implements Runnable {
         private final Socket clientSocket;
@@ -530,6 +653,9 @@ public class Servidor extends JFrame {
                             if ("OK".equals(resultadoBD)) {
                                 respuesta.addProperty("estado", "ok");
                                 respuesta.addProperty("mensaje", "Cuenta creada correctamente");
+                            } else if ("INVALIDO".equals(resultadoBD)) {
+                                respuesta.addProperty("estado", "error");
+                                respuesta.addProperty("mensaje", "Datos de registro inválidos");
                             } else if ("DUPLICADO".equals(resultadoBD)) {
                                 respuesta.addProperty("estado", "error");
                                 respuesta.addProperty("mensaje", "Ese nombre de usuario ya está en uso");
@@ -545,10 +671,13 @@ public class Servidor extends JFrame {
                         String usuario = datos.get("usuario").getAsString().trim();
                         String contrasenia = datos.get("contrasenia").getAsString();
 
-                        String sesionBD = GestorBD.iniciarSesion(usuario, contrasenia);
+                        String sesionBD = GestorBD.validarCredenciales(usuario, contrasenia);
 
                         synchronized (conectados) {
-                            if (sesionBD == null) {
+                            if (GestorBD.ERROR_BD.equals(sesionBD)) {
+                                respuesta.addProperty("estado", "error");
+                                respuesta.addProperty("mensaje", "No se pudo consultar la base de datos");
+                            } else if (sesionBD == null) {
                                 respuesta.addProperty("estado", "error");
                                 respuesta.addProperty("mensaje", "Usuario o contraseña incorrectos");
                             } else if (conectados.containsKey(usuario)) {
@@ -556,8 +685,11 @@ public class Servidor extends JFrame {
                                 respuesta.addProperty("mensaje", "Ese usuario ya tiene la sesión abierta");
                             } else {
                                 String[] partes = sesionBD.split(":");
-                                idUsuarioSesion = Integer.parseInt(partes[0]);
+                                final int idNuevo = Integer.parseInt(partes[0]);
+                                idUsuarioSesion = idNuevo;
                                 String rol = partes[1];
+                                idsUsuarios.put(usuario, idNuevo);
+                                hiloBD.execute(() -> GestorBD.marcarEnLinea(idNuevo, true));
 
                                 respuesta.addProperty("estado", "ok");
                                 respuesta.addProperty("mensaje", "Sesión iniciada correctamente");
@@ -590,6 +722,8 @@ public class Servidor extends JFrame {
                             String tipo = msg.get("tipo").getAsString();
                             if (tipo.equals("gane")) {
                                 registrarVictoria(usuarioSesion);
+                            } else if (tipo.equals("estadisticas")) {
+                                enviarEstadisticas(out);
                             }
                         } catch (JsonSyntaxException | IllegalStateException | NullPointerException e) {
                             System.err.println("TCP: Mensaje inválido de " + usuarioSesion);
@@ -605,8 +739,10 @@ public class Servidor extends JFrame {
                         manejarDesconexion(usuarioSesion);
                     }
                     if (idUsuarioSesion != null) {
-                        GestorBD.cerrarSesion(idUsuarioSesion);
+                        final int idSalio = idUsuarioSesion;
+                        hiloBD.execute(() -> GestorBD.marcarEnLinea(idSalio, false));
                     }
+                    idsUsuarios.remove(usuarioSesion);
                     direccionesUDP.remove(usuarioSesion);
                     jugadorSalio(usuarioSesion);
                 }

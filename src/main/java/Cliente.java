@@ -1,8 +1,9 @@
-/*Versión con ventana del cliente, los jugadores la usan para iniciar sesión
- * y participar en el torneo. Se conecta directo al Servidor por TCP.
- * Cuando le toca una partida se abre el tablero de damas; los movimientos
- * se mandan por UDP (pasan por el servidor, que se los reenvía al rival) y el
- * jugador tiene un botón "¡Gané!" para avisar al servidor por TCP que ganó.*/
+/*Versión con ventana del cliente, los jugadores la usan para registrarse, iniciar sesión
+ * y participar en el torneo. Se conecta al Servidor por SSL/TLS.
+ * Cuando le toca una partida se abre el tablero del juego elegido por el servidor
+ * (damas o ajedrez); los movimientos se mandan por UDP (pasan por el servidor, que se los
+ * reenvía al rival) y el jugador tiene un botón "¡Gané!" para avisar al servidor que ganó.
+ * Los anuncios del torneo llegan por UDP multicast y las estadísticas se piden al servidor.*/
 
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
@@ -39,6 +40,9 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.ExecutionException;
 import javax.swing.JOptionPane;
+import javax.swing.JTable;
+import javax.swing.table.DefaultTableModel;
+import com.google.gson.JsonArray;
 import java.net.MulticastSocket;
 import javax.swing.JScrollPane;
 import javax.swing.JTextArea;
@@ -77,18 +81,18 @@ public class Cliente extends JFrame {
     private InetAddress direccionServidor;
 
     //tablero de la partida actual (null si no está jugando)
-    private TableroDamas tablero;
+    private TableroJuego tablero; //TableroDamas o TableroAjedrez según el juego
     private JFrame ventanaTablero;
     private JButton botonGaneTablero; //el mismo "¡Gané!", pero dentro de la ventana del tablero
     //movimientos del rival que llegaron antes de que se abriera el tablero
     private final List<int[]> movimientosPendientes = new ArrayList<>();
-    
+
     public Cliente() {
         super("Entrar a la sala");
-        
+
         System.setProperty("javax.net.ssl.trustStore", "keystore.jks");
         System.setProperty("javax.net.ssl.trustStorePassword", "123456");
-        
+
         JPanel panel = new JPanel(new GridBagLayout());
         panel.setBorder(BorderFactory.createEmptyBorder(24, 28, 24, 28));
 
@@ -192,8 +196,8 @@ public class Cliente extends JFrame {
 
     //Mismo envío de siempre: arma el JSON, lo manda por TCP y espera la respuesta
     private JsonObject enviarLogin(String usuario, String contrasenia) throws IOException {
-    SSLSocketFactory sf = (SSLSocketFactory) SSLSocketFactory.getDefault();
-    SSLSocket nuevo = (SSLSocket) sf.createSocket(HOST_SERVIDOR, PUERTO_SERVIDOR);
+        SSLSocketFactory sf = (SSLSocketFactory) SSLSocketFactory.getDefault();
+        SSLSocket nuevo = (SSLSocket) sf.createSocket(HOST_SERVIDOR, PUERTO_SERVIDOR);
 
         try {
             nuevo.startHandshake();
@@ -204,10 +208,11 @@ public class Cliente extends JFrame {
 
             //armar el JSON con los datos del login
             JsonObject mensaje = new JsonObject();
+            mensaje.addProperty("tipo", "login");
             mensaje.addProperty("usuario", usuario);
             mensaje.addProperty("contrasenia", contrasenia);
 
-            System.out.println("Enviando mensaje al servidor: " + mensaje);
+            System.out.println("Enviando login de " + usuario + " al servidor");
             escritor.println(mensaje.toString());
 
             //Esperar respuesta
@@ -266,6 +271,12 @@ public class Cliente extends JFrame {
         bitacoraTorneo.setLineWrap(true);
         bitacoraTorneo.setWrapStyleWord(true);
         JScrollPane scrollAnuncios = new JScrollPane(bitacoraTorneo);
+        //tamaño fijo: si la ventana queda unos pixeles más baja de lo que pide (pasa con pack() en
+        //ventanas no redimensionables), GridBagLayout pasa todo a tamaños MÍNIMOS y este cuadro
+        //se encogía a una línea. Con el mínimo igual al preferido ya no se puede encoger.
+        Dimension tamanioAnuncios = new Dimension(380, 140);
+        scrollAnuncios.setPreferredSize(tamanioAnuncios);
+        scrollAnuncios.setMinimumSize(tamanioAnuncios);
         c.gridy = 3;
         c.insets = new Insets(0, 0, 14, 0);
         sala.add(scrollAnuncios, c);
@@ -276,8 +287,15 @@ public class Cliente extends JFrame {
         botonGane.setEnabled(false);
         botonGane.addActionListener(e -> avisarVictoria());
         c.gridy = 4;
-        c.insets = new Insets(0, 0, 0, 0);
+        c.insets = new Insets(0, 0, 8, 0);
         sala.add(botonGane, c);
+
+        //consultar las estadísticas guardadas en la base de datos
+        JButton botonEstadisticas = new JButton("Ver estadísticas");
+        botonEstadisticas.addActionListener(e -> pedirEstadisticas());
+        c.gridy = 5;
+        c.insets = new Insets(0, 0, 0, 0);
+        sala.add(botonEstadisticas, c);
 
         setTitle("Sala de espera");
         setContentPane(sala);
@@ -301,6 +319,50 @@ public class Cliente extends JFrame {
         etiquetaSala.setForeground(Color.DARK_GRAY);
         etiquetaSala.setText("Avisando al servidor...");
         pack();
+    }
+
+    //Le pide al servidor las estadísticas (la respuesta llega como un aviso "estadisticas")
+    private void pedirEstadisticas() {
+        JsonObject mensaje = new JsonObject();
+        mensaje.addProperty("tipo", "estadisticas");
+        salida.println(mensaje.toString());
+    }
+
+    //Muestra la tabla de estadísticas en una ventanita (sin tocar el tablero ni la sala)
+    private void mostrarEstadisticas(JsonObject aviso) {
+        if (!aviso.has("filas") || !aviso.has("columnas")) {
+            JOptionPane.showMessageDialog(this, aviso.get("mensaje").getAsString(),
+                    "Estadísticas", JOptionPane.WARNING_MESSAGE);
+            return;
+        }
+
+        JsonArray columnas = aviso.getAsJsonArray("columnas");
+        JsonArray filas = aviso.getAsJsonArray("filas");
+
+        String[] titulos = new String[columnas.size()];
+        for (int i = 0; i < titulos.length; i++) {
+            titulos[i] = columnas.get(i).getAsString();
+        }
+        DefaultTableModel modelo = new DefaultTableModel(titulos, 0) {
+            @Override
+            public boolean isCellEditable(int fila, int columna) {
+                return false;
+            }
+        };
+        for (int i = 0; i < filas.size(); i++) {
+            JsonArray f = filas.get(i).getAsJsonArray();
+            Object[] datos = new Object[f.size()];
+            for (int j = 0; j < datos.length; j++) {
+                datos[j] = f.get(j).getAsString();
+            }
+            modelo.addRow(datos);
+        }
+
+        JTable tabla = new JTable(modelo);
+        JScrollPane scroll = new JScrollPane(tabla);
+        scroll.setPreferredSize(new Dimension(520, 220));
+        JOptionPane.showMessageDialog(this, scroll, "Estadísticas de los jugadores",
+                JOptionPane.PLAIN_MESSAGE);
     }
 
     // ------------------------------------------------------------------
@@ -405,7 +467,17 @@ public class Cliente extends JFrame {
             ventanaTablero.dispose();
         }
 
-        tablero = new TableroDamas(lado, this::enviarMovimiento);
+        //el tablero depende del juego que eligió el servidor
+        JPanel panelTablero;
+        if ("Ajedrez".equalsIgnoreCase(juego)) {
+            TableroAjedrez ajedrez = new TableroAjedrez(lado, this::enviarMovimiento);
+            tablero = ajedrez;
+            panelTablero = ajedrez;
+        } else {
+            TableroDamas damas = new TableroDamas(lado, this::enviarMovimiento);
+            tablero = damas;
+            panelTablero = damas;
+        }
 
         ventanaTablero = new JFrame(juego + ": " + miUsuario + " vs " + rival);
 
@@ -416,7 +488,7 @@ public class Cliente extends JFrame {
 
         JPanel contenido = new JPanel(new BorderLayout(0, 6));
         contenido.setBorder(BorderFactory.createEmptyBorder(0, 8, 8, 8));
-        contenido.add(tablero, BorderLayout.CENTER);
+        contenido.add(panelTablero, BorderLayout.CENTER);
         contenido.add(botonGaneTablero, BorderLayout.SOUTH);
         ventanaTablero.setContentPane(contenido);
         ventanaTablero.setDefaultCloseOperation(JFrame.DISPOSE_ON_CLOSE);
@@ -480,6 +552,12 @@ public class Cliente extends JFrame {
         String tipo = aviso.has("tipo") ? aviso.get("tipo").getAsString() : "";
         String texto = aviso.has("mensaje") ? aviso.get("mensaje").getAsString() : "";
 
+        //las estadísticas se muestran aparte: no deben cerrar el tablero ni cambiar la sala
+        if (tipo.equals("estadisticas")) {
+            mostrarEstadisticas(aviso);
+            return;
+        }
+
         Color color;
         boolean puedeGanar = false;
 
@@ -521,7 +599,7 @@ public class Cliente extends JFrame {
         etiquetaResultado.setText(texto);
         pack();
     }
-    
+
     private void abrirRegistro() {
         regFrame = new RegistroFrame(new RegistroFrame.OnRegistroListener() {
             @Override
@@ -590,7 +668,7 @@ public class Cliente extends JFrame {
             }
         }).start();
     }
-    
+
     // ------------------------------------------------------------------
     //  UDP Multicast: anuncios globales del torneo
     // ------------------------------------------------------------------
@@ -612,10 +690,10 @@ public class Cliente extends JFrame {
                 while (!msocket.isClosed()) {
                     msocket.receive(paquete);
                     String mensaje = new String(
-                        paquete.getData(),
-                        paquete.getOffset(),
-                        paquete.getLength(),
-                        StandardCharsets.UTF_8
+                            paquete.getData(),
+                            paquete.getOffset(),
+                            paquete.getLength(),
+                            StandardCharsets.UTF_8
                     );
 
                     SwingUtilities.invokeLater(() -> {
@@ -642,7 +720,7 @@ public class Cliente extends JFrame {
         hilo.setDaemon(true);
         hilo.start();
     }
-    
+
     public static void main(String[] args) {
         System.out.println("CLIENTE GUI INICIADO");
 

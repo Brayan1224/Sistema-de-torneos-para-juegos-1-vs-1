@@ -1,94 +1,195 @@
-/*
- * Click nbfs://nbhost/SystemFileSystem/Templates/Licenses/license-default.txt to change this license
- * Click nbfs://nbhost/SystemFileSystem/Templates/Classes/Class.java to edit this template
- */
-
-/**
+/*Todas las consultas a la base de datos (PostgreSQL). Ningún método lanza excepciones
+ * hacia afuera: si la base falla, se avisa en consola y se devuelve un valor de error
+ * (-1, false, null o lista vacía) para que el servidor siga funcionando.
  *
- * @author jonyx
- */
-import java.nio.charset.StandardCharsets;
+ * Lo que guarda:
+ *  - usuarios: registro, inicio de sesión (contraseña con PBKDF2 + sal) y si están en línea.
+ *  - torneos:  uno por cada vez que el servidor presiona "Iniciar torneo", con su campeón.
+ *  - partidas: cada duelo de cada ronda, con ganador, motivo y fechas.
+ *  - partida_jugadores: puntaje y resultado de cada jugador en cada partida.*/
+
 import java.security.MessageDigest;
-import java.sql.*;
+import java.security.SecureRandom;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.sql.Types;
+import java.util.ArrayList;
+import java.util.Base64;
+import java.util.List;
+import javax.crypto.SecretKeyFactory;
+import javax.crypto.spec.PBEKeySpec;
 
 public class GestorBD {
 
-    // Genera el hash SHA-256 para guardar y validar contraseñas
-    public static String sha256(String texto) {
+    //resultado especial de validarCredenciales cuando la base de datos no responde
+    public static final String ERROR_BD = "ERROR_BD";
+
+    private static final int ITERACIONES_HASH = 120_000;
+
+    // ------------------------------------------------------------------
+    //  Contraseñas: PBKDF2 con sal aleatoria ("pbkdf2$iteraciones$sal$hash")
+    // ------------------------------------------------------------------
+
+    public static String hashPassword(String password) {
+        byte[] sal = new byte[16];
+        new SecureRandom().nextBytes(sal);
+        byte[] hash = pbkdf2(password, sal, ITERACIONES_HASH, 256);
+        return "pbkdf2$" + ITERACIONES_HASH + "$"
+                + Base64.getEncoder().encodeToString(sal) + "$"
+                + Base64.getEncoder().encodeToString(hash);
+    }
+
+    public static boolean verificarPassword(String password, String guardado) {
         try {
-            MessageDigest md = MessageDigest.getInstance("SHA-256");
-            byte[] hash = md.digest(texto.getBytes(StandardCharsets.UTF_8));
-            StringBuilder hex = new StringBuilder();
-            for (byte b : hash) {
-                hex.append(String.format("%02x", b));
+            String[] p = guardado.split("\\$");
+            if (p.length != 4 || !p[0].equals("pbkdf2")) {
+                return false;
             }
-            return hex.toString();
+            int iteraciones = Integer.parseInt(p[1]);
+            byte[] sal = Base64.getDecoder().decode(p[2]);
+            byte[] esperado = Base64.getDecoder().decode(p[3]);
+            byte[] calculado = pbkdf2(password, sal, iteraciones, esperado.length * 8);
+            return MessageDigest.isEqual(esperado, calculado); //comparación en tiempo constante
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
+    private static byte[] pbkdf2(String password, byte[] sal, int iteraciones, int bits) {
+        try {
+            SecretKeyFactory f = SecretKeyFactory.getInstance("PBKDF2WithHmacSHA256");
+            return f.generateSecret(new PBEKeySpec(password.toCharArray(), sal, iteraciones, bits)).getEncoded();
         } catch (Exception e) {
             throw new RuntimeException(e);
         }
     }
 
-    // 1. Registrar usuario nuevo (rol: "JUGADOR" o "ADMIN")
+    // ------------------------------------------------------------------
+    //  Usuarios
+    // ------------------------------------------------------------------
+
+    //Registra un usuario nuevo. Devuelve "OK", "DUPLICADO", "INVALIDO" o "ERROR"
     public static String registrarUsuarioDetallado(String username, String password, String rol) {
+        if (username == null || username.isEmpty() || username.length() > 30
+                || username.matches(".*[\\s|:].*")
+                || password == null || password.isEmpty()
+                || !("JUGADOR".equals(rol) || "ADMIN".equals(rol))) {
+            return "INVALIDO";
+        }
+
         String sql = "INSERT INTO usuarios (username, password_hash, rol) VALUES (?, ?, ?)";
         try (Connection conn = ConexionBD.getConexion();
              PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setString(1, username);
-            ps.setString(2, sha256(password));
+            ps.setString(2, hashPassword(password));
             ps.setString(3, rol);
             ps.executeUpdate();
             return "OK";
         } catch (SQLException e) {
-            if ("23505".equals(e.getSQLState())) {
+            if ("23505".equals(e.getSQLState())) { //llave duplicada
                 return "DUPLICADO";
             }
-            System.err.println("Error al registrar usuario: " + e.getMessage());
+            System.err.println("BD: Error al registrar usuario: " + e.getMessage());
             return "ERROR";
         }
     }
 
-    // 2. Validar inicio de sesión (devuelve "id_usuario:rol" o null si falla)
-    public static String iniciarSesion(String username, String password) {
-        String sqlSelect = "SELECT id_usuario, rol FROM usuarios WHERE username = ? AND password_hash = ?";
-        String sqlOnline = "UPDATE usuarios SET en_linea = TRUE WHERE id_usuario = ?";
-
+    //Revisa usuario y contraseña. Devuelve "id_usuario:rol", null si son incorrectos
+    //o ERROR_BD si no se pudo consultar la base. (No marca al usuario en línea: eso lo hace el servidor
+    //después de revisar que no tenga ya una sesión abierta.)
+    public static String validarCredenciales(String username, String password) {
+        String sql = "SELECT id_usuario, rol, password_hash FROM usuarios WHERE username = ?";
         try (Connection conn = ConexionBD.getConexion();
-             PreparedStatement ps = conn.prepareStatement(sqlSelect)) {
+             PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setString(1, username);
-            ps.setString(2, sha256(password));
+            try (ResultSet rs = ps.executeQuery()) {
+                if (rs.next() && verificarPassword(password, rs.getString("password_hash"))) {
+                    return rs.getInt("id_usuario") + ":" + rs.getString("rol");
+                }
+            }
+            return null;
+        } catch (SQLException e) {
+            System.err.println("BD: Error en login: " + e.getMessage());
+            return ERROR_BD;
+        }
+    }
 
+    public static void marcarEnLinea(int idUsuario, boolean enLinea) {
+        String sql = "UPDATE usuarios SET en_linea = ? WHERE id_usuario = ?";
+        try (Connection conn = ConexionBD.getConexion();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setBoolean(1, enLinea);
+            ps.setInt(2, idUsuario);
+            ps.executeUpdate();
+        } catch (SQLException e) {
+            System.err.println("BD: Error al actualizar en_linea: " + e.getMessage());
+        }
+    }
+
+    //Al arrancar el servidor: si se cerró mal, nadie puede seguir "en línea"
+    public static void resetearEnLinea() {
+        try (Connection conn = ConexionBD.getConexion();
+             Statement st = conn.createStatement()) {
+            st.executeUpdate("UPDATE usuarios SET en_linea = FALSE WHERE en_linea");
+        } catch (SQLException e) {
+            System.err.println("BD: No se pudo conectar a la base de datos: " + e.getMessage());
+        }
+    }
+
+    // ------------------------------------------------------------------
+    //  Torneos
+    // ------------------------------------------------------------------
+
+    //Crea el torneo (ya en curso) y devuelve su id, o -1 si falla
+    public static int crearTorneo(String nombre, String tipoJuego, int numJugadores) {
+        String sql = "INSERT INTO torneos (nombre, tipo_juego, num_jugadores, estado) "
+                + "VALUES (?, ?, ?, 'EN_CURSO') RETURNING id_torneo";
+        try (Connection conn = ConexionBD.getConexion();
+             PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, nombre);
+            ps.setString(2, tipoJuego);
+            ps.setInt(3, numJugadores);
             try (ResultSet rs = ps.executeQuery()) {
                 if (rs.next()) {
-                    int id = rs.getInt("id_usuario");
-                    String rol = rs.getString("rol");
-                    try (PreparedStatement psUpd = conn.prepareStatement(sqlOnline)) {
-                        psUpd.setInt(1, id);
-                        psUpd.executeUpdate();
-                    }
-                    return id + ":" + rol;
+                    return rs.getInt(1);
                 }
             }
         } catch (SQLException e) {
-            System.err.println("Error en login: " + e.getMessage());
+            System.err.println("BD: Error al crear torneo: " + e.getMessage());
         }
-        return null;
+        return -1;
     }
 
-    // 3. Marcar desconexión cuando se cierre el socket del cliente
-    public static void cerrarSesion(int idUsuario) {
-        String sql = "UPDATE usuarios SET en_linea = FALSE WHERE id_usuario = ?";
+    //Cierra el torneo con su campeón (idCampeon puede ser null si se canceló)
+    public static void finalizarTorneo(int idTorneo, Integer idCampeon) {
+        String sql = "UPDATE torneos SET estado = ?, id_campeon = ?, fecha_fin = CURRENT_TIMESTAMP "
+                + "WHERE id_torneo = ?";
         try (Connection conn = ConexionBD.getConexion();
              PreparedStatement ps = conn.prepareStatement(sql)) {
-            ps.setInt(1, idUsuario);
+            ps.setString(1, idCampeon != null ? "FINALIZADO" : "CANCELADO");
+            if (idCampeon != null) {
+                ps.setInt(2, idCampeon);
+            } else {
+                ps.setNull(2, Types.INTEGER);
+            }
+            ps.setInt(3, idTorneo);
             ps.executeUpdate();
         } catch (SQLException e) {
-            System.err.println("Error al cerrar sesión: " + e.getMessage());
+            System.err.println("BD: Error al finalizar torneo: " + e.getMessage());
         }
     }
 
-    // 4. Crear sala/partida y devolver su id_partida (-1 si falla)
-    public static int crearPartida(String codigoSala, Integer idTorneo) {
-        String sql = "INSERT INTO partidas (codigo_sala, id_torneo) VALUES (?, ?) RETURNING id_partida";
+    // ------------------------------------------------------------------
+    //  Partidas
+    // ------------------------------------------------------------------
+
+    //Crea una partida ya en curso dentro de un torneo y devuelve su id, o -1 si falla
+    public static int crearPartida(String codigoSala, Integer idTorneo, int ronda) {
+        String sql = "INSERT INTO partidas (codigo_sala, id_torneo, ronda, estado, fecha_inicio) "
+                + "VALUES (?, ?, ?, 'EN_CURSO', CURRENT_TIMESTAMP) RETURNING id_partida";
         try (Connection conn = ConexionBD.getConexion();
              PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setString(1, codigoSala);
@@ -97,78 +198,109 @@ public class GestorBD {
             } else {
                 ps.setNull(2, Types.INTEGER);
             }
+            ps.setInt(3, ronda);
             try (ResultSet rs = ps.executeQuery()) {
-                if (rs.next()) return rs.getInt("id_partida");
+                if (rs.next()) {
+                    return rs.getInt(1);
+                }
             }
         } catch (SQLException e) {
-            System.err.println("Error al crear partida: " + e.getMessage());
+            System.err.println("BD: Error al crear partida: " + e.getMessage());
         }
         return -1;
     }
 
-    // 5. Registrar entrada de un jugador a una partida
-    public static boolean unirJugadorPartida(int idPartida, int idUsuario) {
+    //Registra a los dos jugadores de una partida
+    public static boolean unirJugadoresPartida(int idPartida, int idUsuario1, int idUsuario2) {
         String sql = "INSERT INTO partida_jugadores (id_partida, id_usuario) VALUES (?, ?)";
         try (Connection conn = ConexionBD.getConexion();
              PreparedStatement ps = conn.prepareStatement(sql)) {
             ps.setInt(1, idPartida);
-            ps.setInt(2, idUsuario);
-            return ps.executeUpdate() > 0;
+            ps.setInt(2, idUsuario1);
+            ps.addBatch();
+            ps.setInt(1, idPartida);
+            ps.setInt(2, idUsuario2);
+            ps.addBatch();
+            ps.executeBatch();
+            return true;
         } catch (SQLException e) {
-            System.err.println("Error al unir jugador: " + e.getMessage());
+            System.err.println("BD: Error al unir jugadores: " + e.getMessage());
             return false;
         }
     }
 
-    // 6. Guardar resultado final de un duelo 1 vs 1
-    public static void finalizarPartida(int idPartida, int idGanador, int idPerdedor, int ptsGanador, int ptsPerdedor) {
-        String sqlPartida = "UPDATE partidas SET estado = 'FINALIZADA', id_ganador = ?, fecha_fin = CURRENT_TIMESTAMP WHERE id_partida = ?";
-        String sqlJugador = "UPDATE partida_jugadores SET puntaje = ?, resultado = ? WHERE id_partida = ? AND id_usuario = ?";
+    //Guarda el resultado de un duelo 1 vs 1 (todo o nada: si algo falla no se guarda a medias).
+    //motivo: "VICTORIA" o "DESCONEXION"
+    public static void finalizarPartida(int idPartida, int idGanador, int idPerdedor,
+                                        int ptsGanador, int ptsPerdedor, String motivo) {
+        String sqlPartida = "UPDATE partidas SET estado = 'FINALIZADA', id_ganador = ?, motivo_fin = ?, "
+                + "fecha_fin = CURRENT_TIMESTAMP WHERE id_partida = ? AND estado <> 'FINALIZADA'";
+        String sqlJugador = "UPDATE partida_jugadores SET puntaje = ?, resultado = ? "
+                + "WHERE id_partida = ? AND id_usuario = ?";
 
         try (Connection conn = ConexionBD.getConexion()) {
-            try (PreparedStatement ps1 = conn.prepareStatement(sqlPartida)) {
+            conn.setAutoCommit(false);
+            try (PreparedStatement ps1 = conn.prepareStatement(sqlPartida);
+                 PreparedStatement ps2 = conn.prepareStatement(sqlJugador)) {
+
                 ps1.setInt(1, idGanador);
-                ps1.setInt(2, idPartida);
-                ps1.executeUpdate();
-            }
-            try (PreparedStatement ps2 = conn.prepareStatement(sqlJugador)) {
-                // Ganador
+                ps1.setString(2, motivo);
+                ps1.setInt(3, idPartida);
+                if (ps1.executeUpdate() == 0) {
+                    conn.rollback(); //ya estaba finalizada
+                    return;
+                }
+
                 ps2.setInt(1, ptsGanador);
                 ps2.setString(2, "GANADOR");
                 ps2.setInt(3, idPartida);
                 ps2.setInt(4, idGanador);
                 ps2.executeUpdate();
 
-                // Perdedor
                 ps2.setInt(1, ptsPerdedor);
                 ps2.setString(2, "PERDEDOR");
                 ps2.setInt(3, idPartida);
                 ps2.setInt(4, idPerdedor);
                 ps2.executeUpdate();
+
+                conn.commit();
+            } catch (SQLException e) {
+                conn.rollback();
+                throw e;
             }
         } catch (SQLException e) {
-            System.err.println("Error al finalizar partida: " + e.getMessage());
+            System.err.println("BD: Error al finalizar partida: " + e.getMessage());
         }
     }
 
-    // 7. Consultar tabla de estadísticas lista para enviar por socket
-    public static String obtenerEstadisticas() {
-        StringBuilder sb = new StringBuilder();
-        String sql = "SELECT username, partidas_jugadas, victorias, derrotas, rondas_ganadas_totales FROM vista_estadisticas_jugadores";
+    // ------------------------------------------------------------------
+    //  Estadísticas
+    // ------------------------------------------------------------------
+
+    //Una fila por jugador: {usuario, partidas, victorias, derrotas, puntos, torneos ganados}.
+    //Devuelve null si no se pudo consultar la base.
+    public static List<String[]> obtenerEstadisticas() {
+        String sql = "SELECT username, partidas_jugadas, victorias, derrotas, puntos_totales, torneos_ganados "
+                + "FROM vista_estadisticas_jugadores "
+                + "ORDER BY torneos_ganados DESC, victorias DESC, username";
+        List<String[]> filas = new ArrayList<>();
         try (Connection conn = ConexionBD.getConexion();
              PreparedStatement ps = conn.prepareStatement(sql);
              ResultSet rs = ps.executeQuery()) {
             while (rs.next()) {
-                sb.append(rs.getString("username"))
-                  .append(" | PJ: ").append(rs.getInt("partidas_jugadas"))
-                  .append(" | V: ").append(rs.getInt("victorias"))
-                  .append(" | D: ").append(rs.getInt("derrotas"))
-                  .append(" | Rondas: ").append(rs.getInt("rondas_ganadas_totales"))
-                  .append("\n");
+                filas.add(new String[]{
+                        rs.getString("username"),
+                        String.valueOf(rs.getInt("partidas_jugadas")),
+                        String.valueOf(rs.getInt("victorias")),
+                        String.valueOf(rs.getInt("derrotas")),
+                        String.valueOf(rs.getInt("puntos_totales")),
+                        String.valueOf(rs.getInt("torneos_ganados"))
+                });
             }
+            return filas;
         } catch (SQLException e) {
-            return "Error al consultar estadísticas: " + e.getMessage();
+            System.err.println("BD: Error al consultar estadísticas: " + e.getMessage());
+            return null;
         }
-        return sb.length() > 0 ? sb.toString() : "Sin estadísticas registradas.";
     }
 }

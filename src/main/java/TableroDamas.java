@@ -4,6 +4,8 @@
  *    o a cualquier lugar fuera del cuadro). Esto sirve con fichas propias y del rival,
  *    porque en damas quien se come una ficha es quien la retira.
  *  - Si una ficha cae encima de otra, esa otra también sale del tablero.
+ *  - Las fichas que están "fuera del tablero" se pueden arrastrar de regreso a una casilla vacía
+ *    (por si alguien se equivoca al sacarla).
  *
  * Cada ficha y cada casilla tienen un número fijo, así los dos clientes se mandan los
  * movimientos como "ficha X a la casilla Y" (Y = -1 significa "fuera del tablero")
@@ -24,12 +26,7 @@ import java.awt.geom.Point2D;
 import java.util.ArrayList;
 import java.util.List;
 
-public class TableroDamas extends JPanel {
-
-    //Se avisa cuando EL JUGADOR LOCAL mueve o saca una ficha (para mandarlo por UDP al rival)
-    public interface Oyente {
-        void piezaMovida(int pieza, int celda);
-    }
+public class TableroDamas extends JPanel implements TableroJuego {
 
     public static final int FUERA = -1;
     public static final int LADO = 8;
@@ -100,6 +97,9 @@ public class TableroDamas extends JPanel {
             @Override
             public void mousePressed(MouseEvent e) {
                 int p = piezaEn(e.getX(), e.getY());
+                if (p == -1) {
+                    p = piezaEnBandeja(e.getX(), e.getY()); //una pieza que está fuera del tablero
+                }
                 if (p != -1) {
                     arrastrada = p;
                     mouseX = e.getX();
@@ -126,7 +126,14 @@ public class TableroDamas extends JPanel {
                 arrastrada = -1;
 
                 int celda = celdaEn(e.getX(), e.getY());
-                if (celda == FUERA) {
+                if (posicionPieza[pieza] == FUERA) {
+                    //pieza que estaba fuera del tablero: regresa solo si se suelta en una casilla vacía
+                    //(sea propia o del rival, por si alguien se equivocó al sacarla)
+                    if (celda != FUERA && casillaPermitida(celda) && !ocupada(celda)) {
+                        mover(pieza, celda);
+                        avisar(pieza, celda);
+                    }
+                } else if (celda == FUERA) {
                     //soltada fuera del tablero: la ficha sale (sea propia o del rival)
                     mover(pieza, FUERA);
                     avisar(pieza, FUERA);
@@ -152,12 +159,13 @@ public class TableroDamas extends JPanel {
     }
 
     //Movimiento que llegó del otro jugador por UDP (se valida por si llega algo raro)
+    @Override
     public void aplicarMovimiento(int pieza, int celda) {
         if (pieza < 0 || pieza >= TOTAL_PIEZAS || celda < FUERA || celda >= TOTAL_CELDAS) {
             return;
         }
-        if (posicionPieza[pieza] == FUERA) {
-            return;
+        if (celda == FUERA && posicionPieza[pieza] == FUERA) {
+            return; //ya estaba fuera
         }
         mover(pieza, celda);
     }
@@ -175,6 +183,9 @@ public class TableroDamas extends JPanel {
                 posicionPieza[q] = FUERA;
                 eliminadas.add(q);
             }
+        }
+        if (posicionPieza[pieza] == FUERA) {
+            eliminadas.remove(Integer.valueOf(pieza)); //regresa de "fuera del tablero"
         }
         posicionPieza[pieza] = celda;
         repaint();
@@ -228,6 +239,39 @@ public class TableroDamas extends JPanel {
             double dx = x - px(c);
             double dy = y - py(c);
             if (dx * dx + dy * dy <= RADIO_PIEZA * RADIO_PIEZA) {
+                return p;
+            }
+        }
+        return -1;
+    }
+
+    //Centro en pantalla de una pieza que está en la zona "Fuera del tablero"
+    //(en filas por color, en el orden en que salieron)
+    private int[] centroBandeja(int pieza) {
+        int yBandeja = 2 * MARGEN + TAMANIO_TABLERO;
+        int d = duenio(pieza);
+        int n = 0; //cuántas del mismo color salieron antes
+        for (int p : eliminadas) {
+            if (p == pieza) {
+                break;
+            }
+            if (duenio(p) == d) {
+                n++;
+            }
+        }
+        int x = MARGEN + RADIO_PIEZA_BANDEJA + n * 28;
+        int y = yBandeja + 62 + d * 30;
+        return new int[]{x, y};
+    }
+
+    //Pieza de la zona "Fuera del tablero" que está bajo el mouse, o -1
+    private int piezaEnBandeja(int x, int y) {
+        int radio = RADIO_PIEZA_BANDEJA + 3;
+        for (int p : eliminadas) {
+            int[] c = centroBandeja(p);
+            double dx = x - c[0];
+            double dy = y - c[1];
+            if (dx * dx + dy * dy <= radio * radio) {
                 return p;
             }
         }
@@ -288,15 +332,13 @@ public class TableroDamas extends JPanel {
 
         g2.setFont(getFont().deriveFont(Font.PLAIN, 12f));
         g2.setColor(Color.DARK_GRAY);
-        g2.drawString("Fuera del tablero (arrastra una ficha hacia afuera para sacarla)", MARGEN, yBandeja + 42);
+        g2.drawString("Fuera del tablero (arrastra una ficha para sacarla o para regresarla)", MARGEN, yBandeja + 42);
 
-        int[] contador = new int[2];
         for (int p : eliminadas) {
-            int d = duenio(p);
-            int x = MARGEN + RADIO_PIEZA_BANDEJA + contador[d] * 28;
-            int y = yBandeja + 62 + d * 30;
-            dibujarPieza(g2, d, x, y, RADIO_PIEZA_BANDEJA);
-            contador[d]++;
+            if (p != arrastrada) { //la que se está arrastrando se dibuja con el mouse
+                int[] centro = centroBandeja(p);
+                dibujarPieza(g2, duenio(p), centro[0], centro[1], RADIO_PIEZA_BANDEJA);
+            }
         }
 
         //ficha que se está arrastrando
