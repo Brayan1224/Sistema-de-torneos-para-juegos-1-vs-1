@@ -457,9 +457,7 @@ public class Cliente extends JFrame {
         }
     }
 
-    // ------------------------------------------------------------------
-    //  Tablero
-    // ------------------------------------------------------------------
+    //Funciones del tablero
 
     //Abre la ventana con el tablero de la partida
     private void abrirTablero(String juego, String rival, int lado) {
@@ -517,10 +515,6 @@ public class Cliente extends JFrame {
         botonGaneTablero = null;
         movimientosPendientes.clear();
     }
-
-    // ------------------------------------------------------------------
-    //  Avisos del servidor (TCP)
-    // ------------------------------------------------------------------
 
     //Se queda esperando los avisos del servidor en otro hilo
     private void escucharServidor() {
@@ -668,10 +662,6 @@ public class Cliente extends JFrame {
             }
         }).start();
     }
-
-    // ------------------------------------------------------------------
-    //  UDP Multicast: anuncios globales del torneo
-    // ------------------------------------------------------------------
 
     private void escucharMulticast() {
         Thread hilo = new Thread(() -> {

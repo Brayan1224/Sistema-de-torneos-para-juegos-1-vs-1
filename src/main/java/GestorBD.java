@@ -1,4 +1,4 @@
-/*Todas las consultas a la base de datos (PostgreSQL). Ningún método lanza excepciones
+/*Todas las consultas a la base de datos (PostgreSQL). Ningun metodo lanza excepciones
  * hacia afuera: si la base falla, se avisa en consola y se devuelve un valor de error
  * (-1, false, null o lista vacía) para que el servidor siga funcionando.
  *
@@ -29,9 +29,7 @@ public class GestorBD {
 
     private static final int ITERACIONES_HASH = 120_000;
 
-    // ------------------------------------------------------------------
     //  Contraseñas: PBKDF2 con sal aleatoria ("pbkdf2$iteraciones$sal$hash")
-    // ------------------------------------------------------------------
 
     public static String hashPassword(String password) {
         byte[] sal = new byte[16];
@@ -67,9 +65,7 @@ public class GestorBD {
         }
     }
 
-    // ------------------------------------------------------------------
-    //  Usuarios
-    // ------------------------------------------------------------------
+    //Logica de usuarios
 
     //Registra un usuario nuevo. Devuelve "OK", "DUPLICADO", "INVALIDO" o "ERROR"
     public static String registrarUsuarioDetallado(String username, String password, String rol) {
@@ -139,9 +135,7 @@ public class GestorBD {
         }
     }
 
-    // ------------------------------------------------------------------
-    //  Torneos
-    // ------------------------------------------------------------------
+    //Logica de torneos
 
     //Crea el torneo (ya en curso) y devuelve su id, o -1 si falla
     public static int crearTorneo(String nombre, String tipoJuego, int numJugadores) {
@@ -181,10 +175,6 @@ public class GestorBD {
             System.err.println("BD: Error al finalizar torneo: " + e.getMessage());
         }
     }
-
-    // ------------------------------------------------------------------
-    //  Partidas
-    // ------------------------------------------------------------------
 
     //Crea una partida ya en curso dentro de un torneo y devuelve su id, o -1 si falla
     public static int crearPartida(String codigoSala, Integer idTorneo, int ronda) {
@@ -229,8 +219,7 @@ public class GestorBD {
         }
     }
 
-    //Guarda el resultado de un duelo 1 vs 1 (todo o nada: si algo falla no se guarda a medias).
-    //motivo: "VICTORIA" o "DESCONEXION"
+    //Guarda el resultado de un duelo 1 vs 1
     public static void finalizarPartida(int idPartida, int idGanador, int idPerdedor,
                                         int ptsGanador, int ptsPerdedor, String motivo) {
         String sqlPartida = "UPDATE partidas SET estado = 'FINALIZADA', id_ganador = ?, motivo_fin = ?, "
@@ -273,9 +262,7 @@ public class GestorBD {
         }
     }
 
-    // ------------------------------------------------------------------
-    //  Estadísticas
-    // ------------------------------------------------------------------
+    //Stats
 
     //Una fila por jugador: {usuario, partidas, victorias, derrotas, puntos, torneos ganados}.
     //Devuelve null si no se pudo consultar la base.

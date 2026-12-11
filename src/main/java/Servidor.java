@@ -70,14 +70,13 @@ public class Servidor extends JFrame {
     public static final int PUERTO_MULTICAST = 9877;
 
 
-    //mínimo de jugadores conectados para poder iniciar (ponle 2 cuando ya no estés probando solo)
+    //mínimo de jugadores conectados para poder iniciar
     public static final int MIN_JUGADORES = 2;
 
     //juegos que se pueden elegir
     private static final String[] JUEGOS = {"Damas", "Ajedrez"};
 
-    //---- base de datos ----
-    //Todo lo que se guarda en la BD se manda a este hilo para no frenar el torneo ni el candado;
+    //base de datos
     //al ser un solo hilo, las operaciones se hacen en el mismo orden en que se pidieron
     //(primero se crea el torneo, luego sus partidas, luego se guardan los resultados).
     private final ExecutorService hiloBD = Executors.newSingleThreadExecutor(r -> {
@@ -103,7 +102,7 @@ public class Servidor extends JFrame {
     private final Map<String, SocketAddress> direccionesUDP = new ConcurrentHashMap<>();
     private volatile DatagramSocket socketUDP;
 
-    //---- estado del torneo (todo se toca dentro de synchronized(conectados)) ----
+    //estado del torneo
     private boolean torneoEnCurso = false;
     private int ronda = 0;
     private String juegoActual = JUEGOS[0];
@@ -187,7 +186,7 @@ public class Servidor extends JFrame {
     private void escucharClientes() {
         System.out.println("SSL/TLS: Servidor encargado de la sesión y registro de los usuarios");
 
-        // Configuración del KeyStore (igual que en PRServerSeguro)
+        //Configuración del KeyStore (igual que en PRServerSeguro)
         System.setProperty("javax.net.ssl.keyStore", "keystore.jks");
         System.setProperty("javax.net.ssl.keyStorePassword", "123456");
 
@@ -209,10 +208,6 @@ public class Servidor extends JFrame {
             SwingUtilities.invokeLater(() -> etiquetaEstado.setText("Error SSL: " + e.getMessage()));
         }
     }
-
-    // ------------------------------------------------------------------
-    //  UDP: movimientos de las piezas
-    // ------------------------------------------------------------------
 
     //Recibe los datagramas de todos los clientes y se los reenvía a su rival
     private void escucharUDP() {
@@ -282,10 +277,6 @@ public class Servidor extends JFrame {
             System.err.println("UDP: No se pudo reenviar: " + e.getMessage());
         }
     }
-
-    // ------------------------------------------------------------------
-    //  Torneo
-    // ------------------------------------------------------------------
 
     //Arma un mensaje JSON sencillo para los clientes
     private JsonObject mensaje(String tipo, String texto) {
@@ -473,7 +464,7 @@ public class Servidor extends JFrame {
 
     private void declararCampeon(String campeon) {
         finalizarTorneoBD(campeon);
-        enviar(campeon, mensaje("campeon", "¡Eres el campeón del torneo! 🏆"));
+        enviar(campeon, mensaje("campeon", "¡Eres el campeón del torneo!"));
         for (String otro : conectados.keySet()) {
             if (!otro.equals(campeon)) {
                 enviar(otro, mensaje("fin", "El torneo terminó. El campeón es " + campeon));
@@ -497,9 +488,7 @@ public class Servidor extends JFrame {
         SwingUtilities.invokeLater(this::actualizarContador);
     }
 
-    // ------------------------------------------------------------------
-    //  Base de datos (siempre en el hilo hiloBD)
-    // ------------------------------------------------------------------
+    //Basede datos
 
     //Crea en la BD la partida de un duelo y registra a sus dos jugadores (se llama con el candado puesto)
     private void crearPartidaBD(String a, String b, int rondaActual, int numero) {
@@ -574,10 +563,6 @@ public class Servidor extends JFrame {
         m.add("filas", datos);
         out.println(m.toString());
     }
-
-    // ------------------------------------------------------------------
-    //  Lista de jugadores en la ventana
-    // ------------------------------------------------------------------
 
     //Actualizan la lista de la ventana (siempre desde el hilo de Swing)
     private void jugadorEntro(String usuario) {
