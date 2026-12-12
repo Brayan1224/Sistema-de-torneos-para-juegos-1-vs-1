@@ -1,0 +1,115 @@
+SSL/TLS: Servidor encargado de la sesión y registro de los usuarios
+UDP: Servidor encargado de los movimientos y la telemetría
+UDP: Socket creado en el puerto 9999
+SSL/TLS: Socket seguro creado en el puerto 5000 (TLSv1.3)
+TCP: Cliente conectado desde la IP 127.0.0.1
+TCP: Cliente 127.0.0.1 mandó {"tipo":"registro","usuario":"alice9143","contrasenia":"pw1","rol":"JUGADOR"}
+TCP: Cliente 127.0.0.1 desconectado
+[TEST] OK    - registro alice
+TCP: Cliente conectado desde la IP 127.0.0.1
+TCP: Cliente 127.0.0.1 mandó {"tipo":"registro","usuario":"bob9143","contrasenia":"pw2","rol":"JUGADOR"}
+TCP: Cliente 127.0.0.1 desconectado
+[TEST] OK    - registro bob
+TCP: Cliente conectado desde la IP 127.0.0.1
+TCP: Cliente 127.0.0.1 mandó {"tipo":"registro","usuario":"hacker9143","contrasenia":"x","rol":"ADMIN","codigoAdmin":"mal"}
+TCP: Cliente 127.0.0.1 desconectado
+[TEST] OK    - ADMIN con codigo incorrecto RECHAZADO
+TCP: Cliente conectado desde la IP 127.0.0.1
+TCP: Cliente 127.0.0.1 mandó {"tipo":"registro","usuario":"root9143","contrasenia":"adm","rol":"ADMIN","codigoAdmin":"ADMIN-2026"}
+TCP: Cliente 127.0.0.1 desconectado
+[TEST] OK    - ADMIN con codigo correcto
+TCP: Cliente conectado desde la IP 127.0.0.1
+TCP: Cliente 127.0.0.1 mandó {"tipo":"login","usuario":"alice9143","contrasenia":"mal"}
+TCP: Cliente 127.0.0.1 desconectado
+[TEST] OK    - login con password incorrecta RECHAZADO
+TCP: Cliente conectado desde la IP 127.0.0.1
+TCP: Cliente 127.0.0.1 mandó {"tipo":"login","usuario":"alice9143","contrasenia":"pw1","cliente":"monitor"}
+TCP: Cliente 127.0.0.1 desconectado
+[TEST] OK    - jugador NO puede usar el monitor
+TCP: Cliente conectado desde la IP 127.0.0.1
+SSL/TLS: Error con el cliente 127.0.0.1: (protocol_version) The client supported protocol versions [TLSv1.2] are not accepted by server preferences [TLSv1.3]
+TCP: Cliente 127.0.0.1 desconectado
+[TEST] OK    - TLS 1.2 RECHAZADO por el servidor (SSLHandshakeException)
+TCP: Cliente conectado desde la IP 127.0.0.1
+SSL/TLS: Error con el cliente 127.0.0.1: (certificate_unknown) Received fatal alert: certificate_unknown
+TCP: Cliente 127.0.0.1 desconectado
+[TEST] OK    - certificado no confiable RECHAZADO (SSLHandshakeException)
+TCP: Cliente conectado desde la IP 127.0.0.1
+TCP: Cliente conectado desde la IP 127.0.0.1
+TCP: Cliente conectado desde la IP 127.0.0.1
+SSL/TLS (Login) - TLSv1.3 / TLS_AES_256_GCM_SHA384
+Enviando login de alice9143 al servidor
+TCP: Cliente 127.0.0.1 mandó {"tipo":"login","usuario":"alice9143","contrasenia":"pw1"}
+SSL/TLS (Login) - TLSv1.3 / TLS_AES_256_GCM_SHA384
+Enviando login de bob9143 al servidor
+TCP: Cliente 127.0.0.1 mandó {"tipo":"login","usuario":"bob9143","contrasenia":"pw2"}
+TCP: Cliente 127.0.0.1 mandó {"tipo":"login","cliente":"monitor","usuario":"root9143","contrasenia":"adm"}
+Respuesta recibida: {"estado":"ok","mensaje":"Sesión iniciada correctamente","rol":"JUGADOR","token":"67778db76505468b51b9d1ee87686225"}
+SSL/TLS (Monitor) - TLSv1.3 / TLS_AES_256_GCM_SHA384
+Respuesta recibida: {"estado":"ok","mensaje":"Sesión iniciada correctamente","rol":"JUGADOR","token":"e95d3a2533041ffb183fe1d637a201d1"}
+MULTICAST: Unido a 228.5.6.7:9877 (interfaz: predeterminada)
+UDP: (simulado) se pierde un datagrama hacia /127.0.0.1:50299
+UDP: (simulado) se pierde un datagrama 'registro'
+MULTICAST: Unido a 228.5.6.7:9877 (interfaz: predeterminada)
+UDP: sin ack del seq 1 (intento 1)
+[TEST] OK    - monitor autenticado (token UDP recibido)
+UDP: Datagrama rechazado (token inv?lido) desde /127.0.0.1:57777
+[TEST] OK    - UDP con token falso IGNORADO (sin respuesta)
+TORNEO: Torneo de Damas iniciado con 2 jugadores
+TORNEO: --- Ronda 1 (2 jugadores) ---
+TORNEO: Ronda 1: bob9143 vs alice9143
+UDP: (simulado) se pierde un datagrama hacia /127.0.0.1:55680
+UDP: sin ack del seq 2 (intento 1)
+UDP: (simulado) se pierde un datagrama 'registro'
+UDP: sin ack del seq 2 (intento 2)
+UDP: (simulado) se pierde un datagrama 'registro'
+UDP: sin ack del seq 2 (intento 3)
+UDP: (simulado) se pierde un datagrama hacia /127.0.0.1:55680
+UDP: (simulado) se pierde un datagrama hacia /127.0.0.1:50299
+UDP: sin ack del seq 2 (intento 4)
+UDP: (simulado) se pierde un datagrama 'registro'
+UDP: sin ack del seq 2 (intento 5)
+UDP: el servidor no confirm? el datagrama 2 (se perdi?)
+UDP: (simulado) se pierde un datagrama hacia /127.0.0.1:55680
+UDP: (simulado) se pierde un datagrama hacia /127.0.0.1:47943
+UDP: movimiento del rival aplicado (pieza 1, celda 11)
+UDP: sin ack del seq 4 (intento 1)
+UDP: (simulado) se pierde un datagrama hacia /127.0.0.1:55680
+UDP: movimiento del rival aplicado (pieza 2, celda 12)
+UDP: movimiento del rival aplicado (pieza 3, celda 13)
+UDP: sin ack del seq 5 (intento 1)
+UDP: (simulado) se pierde un datagrama hacia /127.0.0.1:55680
+UDP: sin ack del seq 5 (intento 2)
+UDP: (simulado) se pierde un datagrama 'mov'
+UDP: sin ack del seq 6 (intento 1)
+UDP: (simulado) se pierde un datagrama 'ack'
+UDP: movimiento del rival aplicado (pieza 4, celda 14)
+UDP: (simulado) se pierde un datagrama hacia /127.0.0.1:55680
+UDP: (simulado) se pierde un datagrama 'ack'
+UDP: movimiento del rival aplicado (pieza 5, celda 15)
+UDP: sin ack del seq 7 (intento 1)
+UDP: (simulado) se pierde un datagrama 'ack'
+UDP: (simulado) se pierde un datagrama 'ack'
+UDP: movimiento del rival aplicado (pieza 6, celda 16)
+UDP: (simulado) se pierde un datagrama 'mov'
+UDP: movimiento del rival aplicado (pieza 7, celda 17)
+UDP: (simulado) se pierde un datagrama hacia /127.0.0.1:50299
+UDP: sin ack del seq 10 (intento 1)
+UDP: (simulado) se pierde un datagrama 'ack'
+UDP: movimiento del rival aplicado (pieza 8, celda 18)
+UDP: (simulado) se pierde un datagrama hacia /127.0.0.1:50299
+UDP: (simulado) se pierde un datagrama hacia /127.0.0.1:50299
+[MON] jugadores=2 torneo=Sí juego=Damas ronda=1 enlace=OK
+[MON] anuncios multicast:
+Torneo de Damas iniciado con 2 jugadores
+--- Ronda 1 (2 jugadores) ---
+Ronda 1: bob9143 vs alice9143
+
+Enviado al servidor: {"tipo":"gane"}
+TORNEO: Ronda 1: ganó alice9143 (eliminado: bob9143)
+TORNEO: ¡CAMPEÓN: alice9143!
+UDP: (simulado) se pierde un datagrama hacia /127.0.0.1:50299
+[BD] torneo: FINALIZADO campeon=alice9143
+[BD] partida T2-R1-1 FINALIZADA VICTORIA jugadores=2
+[BD] partida T3-R1-1 FINALIZADA VICTORIA jugadores=2
+[FIN] pruebas con falla: 0
